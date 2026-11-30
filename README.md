@@ -1,5 +1,7 @@
 # LAB-5: 系统调用流程建立 + 用户态虚拟内存管理
 
+[查看五项课程测试的 QEMU 与实板结果](#课程测试结果2026-11-30)
+
 **前言**
 
 在lab-4中, 我们初步实现了第一个用户进程`proczero`
@@ -726,4 +728,34 @@ python3 tests/lab5/run.py
 
 VisionFive2 参数来自 JH7110 的 [Linux SoC DTS](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/boot/dts/starfive/jh7110.dtsi)、[板级 DTS](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/boot/dts/starfive/jh7110-common.dtsi) 及 [U-Boot 板卡配置](https://github.com/u-boot/u-boot/blob/v2024.04/include/configs/starfive-visionfive2.h)。内核从 `0x40200000` 启动，使用 `[0x40200000, 0x48200000)` 管理窗口。有效 hart 是 1–4，PLIC S-context 是 2、4、6、8。UART0 使用 IRQ 32 和 32 位寄存器访问，timebase 为 4 MHz。
 
-**实板验收待测。** 软件交付时开发板未连接。默认镜像在 `target/vf2/kernel/kernel-vf2.bin`。如需保留验收脚本交叉构建的各个测试镜像，执行 `python3 tests/lab5/run.py --vf2-output /tmp/lab5-vf2-images`。上板前按指导书用 `bdinfo`、匹配的 DTB 和实际装载地址核对管理窗口，记录串口、各 hart 启动、时钟及各用例结果。
+默认的开发板镜像位于 `target/vf2/kernel/kernel-vf2.bin`。执行 `python3 tests/lab5/run.py --vf2-output /tmp/lab5-vf2-images` 可保留各用例的交叉编译镜像。
+
+## 课程测试结果（2026-11-30）
+
+基于 `83858f9`，五项课程测试在双核 QEMU 8.2.2 和 VisionFive 2 v1.3B 实板上均通过。
+
+| 课程测试 | 两个平台的实测结果 |
+| --- | --- |
+| 1. 用户态与内核态数据传递 | `copyout` 将数组写入用户空间，`copyin` 读回并打印 `1 2 3 4 5`，`copyinstr` 读回字符串 `hello, world`。 |
+| 2. 堆调整与栈增长 | 堆顶从 `0x2000` 扩到 `0xb000`，重复请求后仍为 `0xb000`，随后缩到 `0x6000`。用户栈从 1 页增至 2 页，再增至 5 页，两次写入的字符串均能读回。 |
+| 3. 多核节点池 | 并发申请的 256 个节点互不重复，耗尽时再申请返回空指针。全部归还后，空闲链表中索引 0–255 各出现一次。 |
+| 4. `mmap` 与 `munmap` | 逐次检查 7 次映射和 7 次解除映射后的区间。14 次均与预期一致，覆盖相邻区间合并、中间拆分和边界收缩，最后区间链表为空。 |
+| 5. 页表复制与销毁 | 副本读出原页内容 `A`，在副本写入 `B` 并销毁副本后，原页仍能读出 `A`。内核输出 `VM PASS`。 |
+
+### QEMU 双核
+
+执行上面的 `python3 tests/lab5/run.py`，脚本分别启动各用例并交叉编译开发板镜像。第二张图按调用顺序列出了实际映射区间，页号相对 `MMAP_BEGIN`，右端点不包含在区间内。
+
+![QEMU 串口输出、节点池与页表检查，以及开发板镜像构建结果](picture/lab5/2026-11-30/qemu-vf2-build.png)
+
+![QEMU 上七次 mmap 和七次 munmap 后的区间变化](picture/lab5/2026-11-30/mmap-munmap.png)
+
+### VisionFive 2 v1.3B 实板
+
+先单独验证用户态数据传递和 UART 回显，再将四段课程用户程序与节点池、页表检查放进同一个测试镜像。U-Boot 通过串口将镜像加载到内存 `0x40200000`，校验 CRC32 为 `74b45d19`，并使用与板型匹配的设备树启动。串口记录了 hart 1、2、3、4 各启动一次。
+
+![实板型号、镜像校验、四核启动、用户程序输出和时钟采样](picture/lab5/2026-11-30/vf2-boot-and-vm.png)
+
+实板还逐字节验证了 UART 的字符、退格和换行回显。两次采样相隔约 1.25 秒，时钟计数从 22 增至 35。切换测试时，固件曾报告无法读取电源管理寄存器，软件重启失败。重新上电后，组合镜像完成了上表全部五项测试。
+
+![实板五项测试、串口与时钟检查，以及十四次映射区间核对结果](picture/lab5/2026-11-30/vf2-test-results.png)
