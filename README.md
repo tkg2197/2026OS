@@ -527,6 +527,18 @@ pa = PTE_TO_PA(*pte) + (va & (VM_LEVEL_SIZE(level) - 1));
 
 测试要求来自 [ECNU OSLab 2026 Lab2 任务页](https://gitee.com/christinaaa/ecnu-oslab-2026-task/tree/lab2/)，本次核对的任务分支提交为 `79b9ad32fca56697e8d904f349a151444e3fdcd8`。任务页第二阶段的物理页测试、第三阶段的页表测试，以及三个进阶目标均已覆盖。
 
+### 2026-11-30 课程必测结果
+
+在 `aac0b4d` 上执行 `python3 tests/lab2/run.py --output /tmp/lab2-required`。完整工程构建成功，六个用例均通过。每个用例独立启动双核 QEMU 8.2.2，以下截图摘自本次串口输出。
+
+两核共申请 1024 个不同的物理页，释放后空闲页数恢复到 1024。内核区和用户区各自耗尽后，再申请一页均触发预期的 panic。用户区另外验证了 10 页的释放与重新分配，逐页清零检查通过。
+
+![双核物理页分配与释放、两个区域的耗尽及用户页清零](pictures/lab2/2026-11-30/physical-pages.png)
+
+启用 Sv39 后，修改 VA 0 的权限并解除另外两处映射，页表中的有效叶子从 5 个减至 3 个。独立的映射与解映射断言也通过，两个 hart 均完成分页检查。
+
+![两次页表打印、映射断言与六个用例的汇总](pictures/lab2/2026-11-30/page-tables.png)
+
 ### 环境、构建范围与复现
 
 本次实测时间为 **2026-10-15（Asia/Shanghai）**，使用 WSL Ubuntu、RISC-V GCC 13.3.0、QEMU 8.2.2、QEMU 自带 OpenSBI，内存 130 MiB，双 hart，`-accel tcg,thread=multi`。每个用例重新启动 QEMU，编译保留 `-Wall -Werror`。
