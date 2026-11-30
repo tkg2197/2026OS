@@ -30,3 +30,15 @@ make run
 运行后，终端显示双核启动信息和递增的 `ticks`，修改 `INTERVAL` 再构建即可比较滴答速度。直接输入字符、退格和回车可观察 UART 回显。
 
 完成目标见 [Lab3 验收规格](spec/patches/lab3.yaml)：时钟 ticks 持续推进，修改 `INTERVAL` 后频率相应变化，UART 正常回显并处理退格与换行。
+
+## 课程测试结果（2026-11-30）
+
+在 `7192e78` 上使用双核 QEMU 8.2.2 对照课程的三个测试点运行。[Lab 3 任务说明](https://gitee.com/christinaaa/ecnu-oslab-2026-task/tree/lab3/)
+
+| 测试 | 实测结果 |
+| --- | --- |
+| 时钟滴答 | 两个 hart 均完成启动。三档设置下，均连续收到 `ticks = 1` 至 `ticks = 10`。 |
+| 调整时钟间隔 | 将 `src/kernel/trap/type.h` 中的 `INTERVAL` 分别设为 500000、1000000、2000000 并重新构建。相邻十次滴答的九个时间差中位数依次为 50.32、100.35、200.53 ms。 |
+| UART 回显 | 输入 `abX〈退格〉cY〈DEL〉〈回车〉Z〈换行〉`，屏幕显示两行 `abc` 和 `Z`。两种退格均回显 `08 20 08`，两种换行均回显 `0d 0a`，随后滴答继续。 |
+
+![双核启动、三档时钟间隔，以及 UART 输入与回显字节](pictures/lab3/2026-11-30/timer-uart.png)
