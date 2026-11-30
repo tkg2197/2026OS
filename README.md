@@ -534,3 +534,17 @@ python3 tests/lab6/run.py
 QEMU 默认双核，单核与双核构建各有独立目录。默认用户入口验证 PID 1 并打印 `proczero: hello world!`。验收脚本分别在单核和双核下运行指导书的四个用户程序，验证 PID、fork、父子进程的内存与退出状态，以及 sleep/wait。历史压力和异常用例可通过 `python3 tests/lab6/run.py --extended` 单独启用。
 
 `make CPPFLAGS=-DLAB6_TRACE` 可在重新构建时启用 fork 诊断输出。
+
+## 课程测试结果（2026-11-30）
+
+在 `45428ee` 上执行 `python3 tests/lab6/run.py`。指导书的四个用户程序在 QEMU 8.2.2 的单核、双核配置下各通过一次，共 8 次。下图展示双核串口输出。为观察调度与睡眠，另在临时副本的调度器和 `timer_wait` 中加入打印，复跑了测试 2 和 4。[Lab 6 任务说明](https://gitee.com/christinaaa/ecnu-oslab-2026-task/tree/lab6/)
+
+1. **首进程 PID。** 用户程序仅在 `getpid() == 1` 时打印问候，实际输出一次 `proczero: hello world!`。
+2. **两轮 fork。** 三层输出的行数分别为 1、2、4。双核调度记录中可见 PID 1 至 4 都获得了运行机会。
+
+![首进程问候、父子 PID、三层输出及调度记录](picture/lab6/2026-11-30/pid-fork.png)
+
+3. **fork 后的内存与 wait。** 子进程打印课程示例中的三段字符串，随后以 1234 退出。父进程回收到子进程 PID 2 的退出状态，打印 `2good boy!`。
+4. **sleep 与唤醒。** 子进程请求睡眠 30 个 tick，实测经过 30 个 tick 后返回。串口依次输出 `Ready to sleep!`、`Ready to exit!` 和父进程的 `Child exit!`。
+
+![子进程内存、退出状态、睡眠时长及单双核八次验收结果](picture/lab6/2026-11-30/copy-sleep.png)
