@@ -32,3 +32,12 @@ make run
 在 Lab3 所需工具之外，用户代码嵌入还需要 `xxd`。`src/user/initcode.h` 由构建生成，不提交到仓库。
 
 默认启动后，首个用户进程通过两次系统调用输出两行 `proczero: hello world!`，随后在用户态循环。此时可继续输入字符验证 UART 回显，时钟中断继续运行。内核接口契约详见 [Lab4 验收规格](spec/patches/lab4.yaml)。
+
+## 课程测试结果（2026-11-30）
+
+在 `2d181a0` 上使用双核 QEMU 8.2.2 运行默认用户程序，两项测试均通过。[Lab 4 任务说明](https://gitee.com/christinaaa/ecnu-oslab-2026-task/tree/lab4/)
+
+1. **系统调用。** 用户程序在 `0x1008` 和 `0x100c` 各执行一次 `ecall`。中断跟踪分别记录一次 `user_ecall`，串口恰好打印两行 `proczero: hello world!`。
+2. **用户态时钟与串口中断。** 两次调用返回后，程序在 `0x1010` 自循环。在约 2.5 秒的采样中，QEMU 记录了 23 次时钟中断和 17 次外部中断，其被中断地址均为 `0x1010`。串口回显包含普通字符、退格和换行，收发字节见图。可用 `make run QEMU="qemu-system-riscv64 -d int -D /tmp/lab4-interrupts.log"` 复现跟踪，启动后在串口输入字符。
+
+![两次系统调用、用户循环反汇编、中断计数和 UART 回显](pictures/lab4/2026-11-30/user-traps.png)
