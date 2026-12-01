@@ -32,6 +32,6 @@ functions:
     - 每个hart安装内核页表、本地PLIC与stvec环境，使用SBI TIME设置首次定时事件并开启中断。
     post:
     - hart0在共享初始化完成前不启动次级hart；每次HSM调用均检查sbi_ret_t.error。
-    - hart0完成本地执行环境后调用proc_make_first；其他hart等待initialized后完成本地初始化并停在可处理中断的wfi循环。
+    - hart0完成本地执行环境后调用proc_make_first；其他hart等待initialized后完成本地初始化，由 hart1 开放 RX 并在主循环处理回显。
     - 每个hart恰好输出一次带OpenSBI的启动提示；共享初始化和首进程创建仅由hart0执行。
     - 主流程不返回。

@@ -55,11 +55,14 @@ void main(void)
     timer_init();
 
     if (hartid == 0)
-    {
-        uart_enable_rx_interrupt();
         proc_make_first();
+
+    if (hartid == uart_rx_hart()) {
+        uart_enable_rx_interrupt();
+        for (;;)
+            uart_echo_poll();
     }
 
-    while (1)
+    for (;;)
         asm volatile("wfi");
 }
