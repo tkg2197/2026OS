@@ -1,6 +1,18 @@
+#include "../arch/satp.h"
+
 # 这部分代码在用户内核切换时发挥作用
 # 不论是内核页表还是用户页表, 这部分代码被映射在同一个虚拟地址空间
 // stvec指向user_vector
+
+# With a tagged user table, the kernel (ASID 0) retains its own translations.
+# If the user ASID is zero, both tables share that tag: fence after the switch.
+.macro fence_if_untagged user_satp
+        slli t2, \user_satp, (64 - SATP_ASID_SHIFT - SATP_ASID_BITS)
+        srli t2, t2, (64 - SATP_ASID_BITS)
+        bnez t2, 1f
+        sfence.vma zero, zero
+1:
+.endm
 
 # kernel.ld 里面添加这个section
 .section trampsec
@@ -75,8 +87,8 @@ user_vector:
         # 将内核页表写入satp寄存器
         # 切换页表后a0指向的地址实效, 所以所有ld操作都要在这之前完成
         ld t1, 0(a0)
-        csrw satp, t1
-        sfence.vma zero, zero
+        csrrw t2, satp, t1
+        fence_if_untagged t2
 
         # 进入trap处理逻辑
         jr t0
@@ -89,7 +101,7 @@ user_return:
 
         # 切换到用户页表
         csrw satp, a1
-        sfence.vma zero, zero
+        fence_if_untagged a1
 
 #---------------------ld 过程 (begin)----------------------
 

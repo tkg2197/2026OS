@@ -43,6 +43,7 @@ typedef struct cpu
 {
     int noff;      // 关中断的深度
     int origin;    // 第一次关中断前的状态
+    uint16 max_asid;   // Writable ASID bits on this hart, read at boot.
     proc_t *proc;  // cpu上运行的进程
     context_t ctx; // 内核自身上下文
 } cpu_t;

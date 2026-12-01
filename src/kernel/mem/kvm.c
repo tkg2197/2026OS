@@ -179,8 +179,12 @@ void kvm_init(void) {
 
 void kvm_inithart(void) {
     vm_sync();
-    w_satp(MAKE_SATP(kernel_pgtbl)); // 启用页表
+    uint64 kernel_satp = MAKE_SATP(kernel_pgtbl);
+    w_satp(kernel_satp | SATP_ASID_MASK);
+    uint16 max_asid = (r_satp() & SATP_ASID_MASK) >> SATP_ASID_SHIFT;
+    w_satp(kernel_satp);
     vm_sync();
+    mycpu()->max_asid = max_asid;
 }
 
 static void vm_print_level(pgtbl_t pgtbl, int level, uint64 base)

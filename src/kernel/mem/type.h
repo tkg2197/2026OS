@@ -1,5 +1,6 @@
 #pragma once
 #include "../lock/type.h"
+#include "../arch/satp.h"
 
 /*---------------------------------- 关于物理内存 ---------------------------------------*/
 
@@ -93,10 +94,10 @@ typedef pte_t *pgtbl_t; // 就是一个指针
 /*
 satp的结构如下：
 前4位是mode，0代表不启动页表，8代表启动三级页表，9代表启用四级页表，10代表启用五级页表
-接下来16位是ASID，linux用它来区分不同进程的地址空间，以减少刷新TLB的次数，但是xv6强制切换页表的时候使用sfence.vma，所有没有使用ASID，这16位被置零
-接下来44位是根页表的物理地址
+接下来16位是ASID，实现支持的位数由每个hart在启动时探测
+低44位是根页表的物理页号
 */
-#define SATP_SV39 (8L << 60)                                           // MODE = SV39
+#define SATP_SV39 (8ULL << 60)                                         // MODE = SV39
 #define MAKE_SATP(pagetable) (SATP_SV39 | (((uint64)pagetable) >> 12)) // 设置MODE和PPN字段
 
 // 获取虚拟地址中的虚拟页(VPN)信息 占9bit

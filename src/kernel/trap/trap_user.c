@@ -64,6 +64,6 @@ void trap_user_return(void)
     w_sepc(p->tf->user_to_kern_epc);
     uint64 entry = TRAMPOLINE + (uint64)(user_return - trampoline);
     // 调用entry地址的函数，传入参数TRAPGRAME和页表
-    ((void (*)(uint64, uint64))entry)(TRAPFRAME, MAKE_SATP(p->pgtbl)); // TRAPFRAME放入a0，用户根页表地址放入a1
+    ((void (*)(uint64, uint64))entry)(TRAPFRAME, p->user_satp); // TRAPFRAME放入a0，用户根页表地址放入a1
     __builtin_unreachable(); // 保证不执行到这里
 }
