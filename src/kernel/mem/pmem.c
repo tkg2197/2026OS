@@ -39,6 +39,18 @@ void pmem_init(void)
     init_region(&user_region, user_begin, end, "user pages", false);
 }
 
+// Pages are aligned and contain a whole number of eight-word groups.
+static void page_zero(void *page)
+{
+    uint64 *words = page;
+    for (unsigned i = 0; i < PGSIZE / sizeof(*words); i += 8)
+    {
+#pragma GCC unroll 8
+        for (unsigned j = 0; j < 8; j++)
+            words[i + j] = 0;
+    }
+}
+
 void *pmem_alloc(bool in_kernel)
 {
     alloc_region_t *region = in_kernel ? &kern_region : &user_region;
@@ -54,7 +66,7 @@ void *pmem_alloc(bool in_kernel)
     }
     spinlock_release(&region->lk);
     if (page)
-        memset(page, 0, PGSIZE);
+        page_zero(page);
     return page;
 }
 
