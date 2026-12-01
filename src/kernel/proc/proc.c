@@ -65,6 +65,11 @@ void proc_make_first(void)
     p->ctx.sp = p->kstack + PGSIZE;
     intr_off();
     cpu_t *cpu = mycpu();
+    p->user_satp = MAKE_SATP(p->pgtbl);
+    if (cpu->max_asid) {
+        p->user_satp |= USER_ASID << SATP_ASID_SHIFT;
+        sfence_vma_asid(USER_ASID);
+    }
     cpu->proc = p;
     swtch(&cpu->ctx, &p->ctx);
     panic("proczero returned");

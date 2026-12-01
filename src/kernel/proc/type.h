@@ -69,11 +69,15 @@ typedef struct trapframe
 typedef uint64 *pgtbl_t;
 typedef struct mmap_region mmap_region_t;
 
+// Fixed nonzero tag for the only user address space.
+#define USER_ASID 1ULL
+
 // 进程
 typedef struct proc
 {
     int pid; // 标识符
 
+    uint64 user_satp;    // The single user process stays on its bootstrap hart.
     pgtbl_t pgtbl;       // 用户态页表
     uint64 heap_top;     // 用户堆顶(以字节为单位)
     uint64 ustack_npage; // 用户栈占用的页面数量

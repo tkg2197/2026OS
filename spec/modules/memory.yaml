@@ -92,7 +92,7 @@ functions:
     pre:
     - 完整 kernel_pgtbl 已发布且当前栈和执行地址在新页表中可访问。
     effects:
-    - 在当前 hart 写入 MAKE_SATP(kernel_pgtbl)，写前写后均执行 sfence.vma。
+    - 在当前 hart 的内核页表上探测可写 ASID 位，恢复内核 ASID 0，探测前后执行 sfence.vma。
     post:
     - 当前 hart 使用内核 Sv39 页表；不会替其他 hart 激活。
   void vm_print(pgtbl_t pgtbl);:

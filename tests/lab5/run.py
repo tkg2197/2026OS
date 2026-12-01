@@ -111,6 +111,7 @@ def main():
             ("brk", brk, ["0x000000000000b000", "0x0000000000006000"]),
             ("stack", stack, ["hello", "world", "stack: 1 ->"]),
             ("mmap", mmap, ["mmap:", "pgtbl:"]),
+            ("ASID-remap", (ROOT / "tests/lab5/asid_remap.c").read_text(), ["ASID remap PASS"]),
         ]
         for name, program, markers in cases:
             initcode.write_text(program)

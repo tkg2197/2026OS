@@ -12,6 +12,8 @@ state:
     偏移112，t6偏移280。
   trapframe_alias: trapframe 页在用户页表中以 TRAPFRAME 出现（RW，不含 PTE_U）；内核页表不映射 TRAPFRAME，内核经恒等映射以物理地址访问同一页，proc.tf 保存该内核可见地址。
 rules:
+- 内核使用 ASID 0，proczero 在启动 hart 使用 ASID 1。修改已发布的用户页表时同步该标签，普通陷阱往返保留翻译。
+- 每个 hart 启动时探测可写 ASID 位。位数为零时，每次切换页表后执行全量本地刷新。
 - 首进程构造完成前不得发布为运行状态；失败不留下半初始化进程。
 - 虚拟地址零页不映射；TRAMPOLINE RX 和 TRAPFRAME RW 不含 PTE_U；用户代码 RXU、栈 RWU。
 - 本阶段不引入多进程 scheduler；首进程通过 swtch 与 trap_user_return 首次进入用户态。

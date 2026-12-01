@@ -56,6 +56,6 @@ void trap_user_return(void)
     w_sepc(tf->user_to_kern_epc);
     void (*enter)(uint64, uint64) = (void *)(TRAMPOLINE +
         ((uint64)user_return - (uint64)trampoline));
-    enter(TRAPFRAME, MAKE_SATP(p->pgtbl));
+    enter(TRAPFRAME, p->user_satp);
     __builtin_unreachable();
 }
