@@ -73,14 +73,14 @@ functions:
     pre:
       - 由调度器首次切入，持有当前 RUNNING 进程的锁，使用该进程的内核栈。
     effects:
-      - 释放进程锁，调用 trap_user_return。
+      - 在已启用的内核页表下，将内核 satp、该进程的内核栈顶和 trap_user_handler 写入 trapframe，再释放进程锁并调用 trap_user_return。
     post:
       - 进入用户态，永不返回。
   int proc_fork(void);:
     pre:
       - 当前进程为 RUNNING，独占自己的用户地址空间。
     effects:
-      - 预留子槽，复制用户页、trapframe、mmap 描述及元数据，子 a0 设为0；按 wait_lock 到子锁的顺序设置 parent 和 RUNNABLE。
+      - 预留子槽，复制用户页、用户 PC 和通用寄存器、mmap 描述及元数据，子 a0 设为0；按 wait_lock 到子锁的顺序设置 parent 和 RUNNABLE。
     post:
       - 父进程得到子 PID，子进程得到0；失败返回-1并回收全部未发布的资源。
   void proc_yield(void);:
@@ -101,7 +101,7 @@ functions:
     pre:
       - 本 hart 已启用内核页表、trap 与本地时钟。
     effects:
-      - 轮询用户槽和工作线程槽，锁下将 RUNNABLE 置为 RUNNING 并设置 cpu.proc，再切入进程；返回后清除 cpu.proc 并解锁。
+      - 轮询用户槽和工作线程槽，锁下将 RUNNABLE 置为 RUNNING 并设置 cpu.proc。对有 trapframe 的进程，在切入前核对 hart ID，有变化时更新；返回后清除 cpu.proc 并解锁。
     post:
       - 持续运行；空闲时等待中断。进程锁随 swtch 交接，同一进程不会同时在两个 hart 运行。
   swtch:

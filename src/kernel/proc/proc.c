@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include "mod.h"
 #include "initcode.h"
 
@@ -176,7 +177,12 @@ void proc_make_first(void)
 
 void proc_return(void)
 {
-    spinlock_release(&myproc()->lk);
+    proc_t *p = myproc();
+    // First dispatch runs with the shared kernel page table active.
+    p->tf->user_to_kern_satp = r_satp();
+    p->tf->user_to_kern_sp = p->kstack + PGSIZE;
+    p->tf->user_to_kern_trapvector = (uint64)trap_user_handler;
+    spinlock_release(&p->lk);
     trap_user_return();
 }
 
@@ -213,7 +219,10 @@ int proc_fork(void)
     }
     child->heap_top = parent->heap_top;
     child->ustack_npage = parent->ustack_npage;
-    *child->tf = *parent->tf;
+    // Only the user PC and the general registers (ra through t6) are inherited.
+    child->tf->user_to_kern_epc = parent->tf->user_to_kern_epc;
+    memmove(&child->tf->ra, &parent->tf->ra,
+            sizeof(trapframe_t) - offsetof(trapframe_t, ra));
     child->tf->a0 = 0;
     memmove(child->name, parent->name, sizeof(child->name));
     int pid = child->pid;
@@ -377,6 +386,7 @@ void proc_sched(void)
 void proc_scheduler(void)
 {
     cpu_t *cpu = mycpu();
+    const uint64 hartid = r_tp();
     cpu->proc = NULL;
     for (;;)
     {
@@ -392,6 +402,9 @@ void proc_scheduler(void)
             {
                 p->state = RUNNING;
                 cpu->proc = p;
+                // The UART worker has no user trapframe.
+                if (p->tf && p->tf->user_to_kern_hartid != hartid)
+                    p->tf->user_to_kern_hartid = hartid;
                 asm volatile("fence.i" ::: "memory");
                 swtch(&cpu->ctx, &p->ctx);
                 cpu->proc = NULL;
