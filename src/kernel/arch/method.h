@@ -128,7 +128,7 @@ static inline uint64 r_time()
 // 打开设备中断
 static inline void intr_on()
 {
-    w_sstatus(r_sstatus() | SSTATUS_SIE);
+    asm volatile("csrsi sstatus, %0" : : "i"(SSTATUS_SIE) : "memory");
 }
 
 // 关闭本核中断，返回原来的 SIE 状态。

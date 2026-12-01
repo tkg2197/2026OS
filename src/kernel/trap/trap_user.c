@@ -19,6 +19,7 @@ void trap_user_handler(void)
     {
         // ecall固定为4字节；其他异步中断不前移用户PC。
         p->tf->user_to_kern_epc += 4;
+        intr_on();
         if (p->tf->a7 == SYS_helloworld)
         {
             printf("proczero: hello world!\n");
@@ -49,11 +50,6 @@ void trap_user_return(void)
     intr_off();
     proc_t *p = myproc();
     assert(p != NULL, "user return: no current process");
-    p->tf->user_to_kern_satp = r_satp();
-    // stack grow from high to low
-    p->tf->user_to_kern_sp = p->kstack + PGSIZE;
-    p->tf->user_to_kern_trapvector = (uint64)trap_user_handler;
-    p->tf->user_to_kern_hartid = mycpuid();
     // next trap will start from here
     w_stvec(TRAMPOLINE + (uint64)(user_vector - trampoline));// 为什么不直接写user_vector?因为user_vector是内核汇编代码地址的代称，用户态无法使用
     uint64 status = r_sstatus();
