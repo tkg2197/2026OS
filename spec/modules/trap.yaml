@@ -7,14 +7,15 @@ owns:
 - src/kernel/trap/method.h
 - src/kernel/trap/type.h
 state:
-  system_timer: 全局共享timer_t，包含由自旋锁保护的uint64 ticks。
+  ticks: 计时 hart 是共享 uint64 计数器的唯一写者。各 hart 通过 relaxed 原子操作读写。
+  next_deadline: 按物理 hart ID 索引的下一次绝对截止时间。
   time_source: S-mode通过r_time读取时间，并通过OpenSBI TIME扩展为每个hart设置下一次绝对时间事件；内核不直接访问CLINT。
   PLIC: 0x0c000000的外部中断控制器；UART_IRQ为10。
-  kernel_vector_frame: 内核栈上的256字节保存区，通用寄存器偏移与trap.S一致；sepc、sstatus由C处理函数从CSR读取。
+  kernel_vector_frame: 内核栈上的128字节保存区，通用寄存器偏移与trap.S一致；sepc、sstatus由C处理函数从CSR读取。
 rules:
 - timer_create与PLIC全局初始化只由hart0执行一次；timer_init由每个hart在S-mode本地trap入口准备好后执行一次。
-- INTERVAL是正的硬件时间计数间隔，当前为1000000；system_timer.ticks计数hart0已处理的时钟中断，不等同于墙钟时间。
-- OpenSBI在到期时向目标hart交付S-mode时钟中断；处理程序必须再次调用sbi_set_timer(r_time()+INTERVAL)，不使用M-mode timer_vector或SSIP转发。
+- INTERVAL 是以硬件时间单位表示的周期。共享 ticks 统计 hart0 自首次定时起已经过的完整周期。
+- 每核从上次截止时间按整周期推进；迟到时一次补足，提前到达的挂起中断只重新设置原截止时间。
 - PLIC claim返回非零IRQ后，同一hart处理完毕恰好complete一次；零表示无可领取源，不complete。
 - 内核trap进入C处理函数时SSTATUS.SIE关闭；kernel_vector恢复其保存的通用寄存器并以sret返回。
 functions:
@@ -22,7 +23,7 @@ functions:
     pre:
     - 当前在S-mode，OpenSBI TIME扩展可用，stvec已指向有效入口，当前hart ID位于0..NCPU-1。
     effects:
-    - 调用sbi_set_timer(r_time()+INTERVAL)设置当前hart的首次绝对时间事件。
+    - 记录 r_time()+INTERVAL 为本核首次截止时间，交给 SBI TIME。
     - 在保留sie其他位的同时设置SIE_STIE。
     post:
     - 当前hart可接收S-mode时钟中断；不会初始化或递增共享ticks，也不直接访问CLINT。
@@ -30,23 +31,24 @@ functions:
     pre:
     - 单次调用，尚无tick更新或读取。
     effects:
-    - 初始化system_timer.lk并将system_timer.ticks清零。
+    - 原子写入初始 ticks 值 0。
     post:
     - 全局tick计数可并发访问。
-  "void timer_update(void);":
+  "uint64 timer_rearm(void);":
     pre:
-    - system_timer已初始化，调用路径只允许hart0贡献共享tick。
+    - 当前 hart 已初始化时钟，处理本核时钟中断。
     effects:
-    - 持有system_timer.lk时递增system_timer.ticks。
+    - 设截止时间为 d。若当前时间已到，令 n = 1 + (now - d) / INTERVAL，并通过 SBI 设置 d + n * INTERVAL。
     post:
-    - 本次贡献一次递增，按uint64回绕，锁已释放。
+    - 返回经过的周期数；提前中断返回 0 并保留 d。
+  "void timer_update(uint64 elapsed);":
+    pre:
+    - 仅计时 hart 调用，elapsed 为本次经过的正周期数。
+    effects:
+    - 以 relaxed 原子读写把 elapsed 加到 ticks。
   "uint64 timer_get_ticks(void);":
-    pre:
-    - system_timer已初始化。
-    effects:
-    - 获取并释放system_timer.lk，读取system_timer.ticks。
     post:
-    - 返回一次一致的tick快照，不重置计数。
+    - 一次 relaxed 原子读取返回共享 tick 快照。
   "void plic_init(void);":
     pre:
     - PLIC可访问且尚无外部中断处理。
@@ -58,10 +60,10 @@ functions:
     pre:
     - 全局PLIC初始化完成，tp为0..NCPU-1内的hart ID。
     effects:
-    - 向当前hart的S enable地址PLIC+0x2080+hart*0x100写入1<<10。
+    - 只在 uart_rx_hart() 对应的 S-context 中使能 UART_IRQ，其他 hart 清除此使能位。
     - 向S threshold地址PLIC+0x201000+hart*0x2000写入0。
     post:
-    - 当前hart的监督者PLIC context可领取UART中断，其他源未使能。
+    - UART 中断投递到执行回显主循环的 hart。
   "int plic_claim(void);":
     pre:
     - 当前hart的监督者PLIC context已初始化。
@@ -80,7 +82,7 @@ functions:
     pre:
     - 当前在S-mode，全局初始化只执行一次；UART、打印和PLIC映射可用，监督者中断关闭。
     effects:
-    - 初始化PLIC全局优先级和共享system_timer。
+    - 初始化PLIC全局优先级和共享 ticks。
     post:
     - 全局trap资源就绪；各hart仍须执行trap_kernel_inithart和timer_init。
   "void trap_kernel_inithart(void);":
@@ -89,12 +91,10 @@ functions:
     effects:
     - 初始化当前hart的PLIC context，把stvec设为kernel_vector，设置sie.SEIE并开启SSTATUS.SIE。
     post:
-    - 当前hart可处理UART外部中断；timer_init随后设置sie.STIE并安排首次时钟事件。
+    - 本核外部中断入口就绪；timer_init 安排首次时钟，回显 hart 随后开放 UART 接收。
   "void timer_interrupt_handler(void);":
     effects:
-    - 通过sbi_set_timer(r_time()+INTERVAL)设置当前hart的下一次时钟事件；当前hart为0时调用timer_update。
-    post:
-    - 本次到期事件已重新安排；只有hart0对共享ticks贡献一次递增。
+    - 调用 timer_rearm 重装本核时钟，hart0 将正的返回值累加到共享 ticks。
   "void external_interrupt_handler(void);":
     effects:
     - claim一个IRQ；UART_IRQ交给uart_intr，其他非零IRQ输出诊断。
@@ -111,9 +111,9 @@ functions:
     - 已识别中断处理完成后返回，由kernel_vector恢复现场；未识别异常或中断输出诊断后panic。
   kernel_vector:
     pre:
-    - 从S-mode trap进入，当前内核栈可写且具备至少256字节保存空间。
+    - 从S-mode trap进入，当前内核栈可写且具备至少128字节保存空间。
     effects:
-    - sp减少256，按trap.S中的固定偏移保存通用寄存器，调用trap_kernel_handler，然后恢复现场。
+    - 在 16 字节对齐的 128 字节栈帧中保存 ra、t0–t6 和 a0–a7，调用 trap_kernel_handler。
     post:
-    - ra偏移0，帧基址形式的sp偏移8，gp偏移16，tp偏移24，a0偏移72，t6偏移240。
-    - tp不从保存区恢复，保持内核hart ID；其余已保存寄存器恢复，sp增加256后通过sret返回。
+    - ra 偏移 0，t0–t6 偏移 8–56，a0–a7 偏移 64–120；按原偏移恢复。
+    - s0–s11 由调用约定保护，tp 跟随当前 hart；sp 增加 128 后以 sret 返回。

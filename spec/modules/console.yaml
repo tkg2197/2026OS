@@ -38,10 +38,16 @@ functions:
       - 有数据返回 0..255；无数据立即返回 -1。
   "void uart_intr(void);":
     effects:
-      - 持续读取当前可用接收字节并通过 printf 回显。
-    post:
-      - 退格 0x08 和删除 0x7f 各输出字节序列 0x08、0x20、0x08。
-      - 每个 CR 或 LF 各输出 CR、LF；其他字节原样输出；接收为空后返回。
+      - 每次最多读取 32 个原始字节并按顺序写入 512 字节环形队列。队列满时屏蔽 RX，取出一批后重新使能。
+  "void uart_echo_poll(void);":
+    effects:
+      - 每批最多取出 32 字节，0x08 和 0x7f 各扩展为 BS、空格、BS；每个 CR 或 LF 扩展为 CR、LF；其余字节原样输出。
+      - 只在接收 hart 的主循环执行，队列空时等待中断。
+  "void console_write(const char *buf, unsigned int len);":
+    pre:
+      - 在可开中断的下半部调用，buf 指向 len 个有效字节。
+    effects:
+      - 每次取得打印锁后复查 TX FIFO 是否空闲，最多写入 16 个字节。等待硬件或重试打印锁时允许中断。
   "void print_init(void);":
     pre:
       - 尚无并发打印或 UART 接收处理。

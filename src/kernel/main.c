@@ -53,18 +53,18 @@ void main(void)
     // 设置本CPU的第一次时钟事件, 并打开S-mode时钟中断
     timer_init();
 
-    if (hartid == 0)
-        uart_enable_rx_interrupt();
+    if (hartid != uart_rx_hart())
+        for (;;)
+            asm volatile("wfi");
 
+    uart_enable_rx_interrupt();
     uint64 last_tick = 0;
     for (;;) {
-        asm volatile("wfi");
-        if (hartid == 0) {
-            uint64 ticks = timer_get_ticks();
-            if (ticks != last_tick) {
-                printf("ticks = %d\n", (int)ticks);
-                last_tick = ticks;
-            }
+        uart_echo_poll();
+        uint64 ticks = timer_get_ticks();
+        if (ticks != last_tick) {
+            printf("ticks = %d\n", (int)ticks);
+            last_tick = ticks;
         }
     }
 }

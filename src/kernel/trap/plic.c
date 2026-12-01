@@ -12,7 +12,7 @@ void plic_inithart()
 {
     int hartid = mycpuid();
     // 使能中断开关
-    *(volatile uint32 *)PLIC_SENABLE(hartid) = (1 << UART_IRQ);
+    *(volatile uint32 *)PLIC_SENABLE(hartid) = hartid == uart_rx_hart() ? (1u << UART_IRQ) : 0;
     // 设置响应阈值
     *(volatile uint32 *)PLIC_SPRIORITY(hartid) = 0;
 }

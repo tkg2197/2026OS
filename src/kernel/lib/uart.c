@@ -5,6 +5,10 @@
 // panic 开始后停止普通输出。
 extern int panicked;
 
+enum { RX_CAPACITY = 512, RX_BATCH = 32, TX_FIFO_BURST = 16 };
+static uint8 rx_ring[RX_CAPACITY];
+static unsigned int rx_head, rx_tail;
+
 // uart 初始化
 void uart_init(void)
 {
@@ -32,6 +36,22 @@ void uart_init(void)
 void uart_enable_rx_interrupt(void)
 {
     WriteReg(IER, IER_RX_ENABLE);
+}
+
+bool uart_tx_ready(void)
+{
+    return (ReadReg(LSR) & LSR_TX_IDLE) != 0;
+}
+
+// Called under the console lock. THRE means the enabled TX FIFO is empty.
+unsigned int uart_try_write(const char *buf, unsigned int len)
+{
+    if (!uart_tx_ready() || __atomic_load_n(&panicked, __ATOMIC_RELAXED))
+        return 0;
+    unsigned int n = len < TX_FIFO_BURST ? len : TX_FIFO_BURST;
+    for (unsigned int i = 0; i < n; i++)
+        WriteReg(THR, (uint8)buf[i]);
+    return n;
 }
 
 void uart_putc_raw(int c)
@@ -71,19 +91,72 @@ int uart_getc_sync(void)
 		return -1;
 }
 
-// 中断处理(键盘输入->屏幕输出)
+// Keep RX on the hart that runs the deferred echo loop.
+int uart_rx_hart(void)
+{
+    return 0;
+}
+
+// Leave unread bytes in the hardware FIFO when the software ring fills.
+// The consumer unmasks RX as soon as it frees space.
 void uart_intr(void)
 {
-	while (1)
-	{
-		int c = uart_getc_sync();
-		if (c == -1)
-		break;
-        if (c == '\b' || c == 0x7f)
-            printf("\b \b");
-        else if (c == '\r' || c == '\n')
-            printf("\r\n");
-        else
-            printf("%c", c);
-	}
+    for (unsigned int i = 0; i < RX_BATCH && rx_head - rx_tail < RX_CAPACITY; i++) {
+        int c = uart_getc_sync();
+        if (c < 0)
+            break;
+        rx_ring[rx_head++ % RX_CAPACITY] = (uint8)c;
+    }
+    if (rx_head - rx_tail == RX_CAPACITY)
+        WriteReg(IER, 0);
+}
+
+// Caller excludes RX interrupts while moving a bounded batch off the ring.
+static unsigned int read_batch(uint8 *buf)
+{
+    unsigned int available = rx_head - rx_tail;
+    unsigned int n = available < RX_BATCH ? available : RX_BATCH;
+    for (unsigned int i = 0; i < n; i++)
+        buf[i] = rx_ring[rx_tail++ % RX_CAPACITY];
+    if (available == RX_CAPACITY)
+        WriteReg(IER, IER_RX_ENABLE);
+    return n;
+}
+
+static void echo_batch(const uint8 *buf, unsigned int n)
+{
+    char out[TX_FIFO_BURST];
+    unsigned int len = 0;
+    for (unsigned int i = 0; i < n; i++) {
+        // Keep each erase or newline together across concurrent print calls.
+        if (sizeof(out) - len < 3) {
+            console_write(out, len);
+            len = 0;
+        }
+        uint8 c = buf[i];
+        if (c == '\b' || c == 0x7f) {
+            out[len++] = '\b';
+            out[len++] = ' ';
+            out[len++] = '\b';
+        } else if (c == '\r' || c == '\n') {
+            out[len++] = '\r';
+            out[len++] = '\n';
+        } else {
+            out[len++] = c;
+        }
+    }
+    console_write(out, len);
+}
+
+// Called with interrupts enabled on the RX hart. A pending interrupt wakes
+// WFI even with SIE clear; pop_off then dispatches it before the next pass.
+void uart_echo_poll(void)
+{
+    uint8 buf[RX_BATCH];
+    push_off();
+    if (rx_head == rx_tail)
+        asm volatile("wfi" ::: "memory");
+    unsigned int n = read_batch(buf);
+    pop_off();
+    echo_batch(buf, n);
 }
