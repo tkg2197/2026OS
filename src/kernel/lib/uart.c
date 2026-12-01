@@ -5,6 +5,8 @@
 // panic 开始后停止普通输出。
 extern int panicked;
 
+enum { TX_FIFO_BURST = 16 };
+
 // uart 初始化
 void uart_init(void)
 {
@@ -26,6 +28,17 @@ void uart_init(void)
 
 	// 使能输出队列和接收队列的中断
 	WriteReg(IER, IER_TX_ENABLE | IER_RX_ENABLE);
+}
+
+// Called under the console lock. THRE means the enabled TX FIFO is empty.
+unsigned int uart_try_write(const char *buf, unsigned int len)
+{
+    if ((ReadReg(LSR) & LSR_TX_IDLE) == 0 || __atomic_load_n(&panicked, __ATOMIC_RELAXED))
+        return 0;
+    unsigned int n = len < TX_FIFO_BURST ? len : TX_FIFO_BURST;
+    for (unsigned int i = 0; i < n; i++)
+        WriteReg(THR, (uint8)buf[i]);
+    return n;
 }
 
 void uart_putc_raw(int c)
