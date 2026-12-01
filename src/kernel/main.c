@@ -28,12 +28,7 @@ void main(void)
 
         __atomic_store_n(&initialized, 1, __ATOMIC_RELEASE);
 
-#ifdef VISIONFIVE2
-        const uint64 hart_limit = NCPU;
-#else
-        const uint64 hart_limit = QEMU_HARTS;
-#endif
-        for (uint64 id = FIRST_HART; id < hart_limit; id++)
+        for (uint64 id = FIRST_HART; id < HART_LIMIT; id++)
         {
             if (id == boot_hartid)
                 continue;

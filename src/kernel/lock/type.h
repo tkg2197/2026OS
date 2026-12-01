@@ -15,4 +15,6 @@ typedef struct sleeplock
     int locked;
     const char *name;
     int pid;
+    struct proc *head;
+    struct proc *tail;
 } sleeplock_t;

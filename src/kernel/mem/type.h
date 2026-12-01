@@ -1,5 +1,6 @@
 #pragma once
 #include "../lock/type.h"
+#include "../arch/satp.h"
 
 /*---------------------------------- 关于物理内存 ---------------------------------------*/
 
@@ -96,7 +97,7 @@ typedef uint64 pte_t;
 typedef pte_t *pgtbl_t;
 
 // satp寄存器相关
-#define SATP_SV39 (8L << 60)                                           // MODE = SV39
+#define SATP_SV39 (8ULL << 60)                                         // MODE = SV39
 #define MAKE_SATP(pagetable) (SATP_SV39 | (((uint64)pagetable) >> 12)) // 设置MODE和PPN字段
 
 // 获取虚拟地址中的虚拟页(VPN)信息 占9bit
@@ -116,6 +117,7 @@ typedef pte_t *pgtbl_t;
 #define PTE_G (1 << 5) // global
 #define PTE_A (1 << 6) // accessed
 #define PTE_D (1 << 7) // dirty
+#define PTE_COW (1 << 9) // Originally writable user leaf; bit 8 is the VM journal marker.
 
 #ifdef VISIONFIVE2
 #define PTE_MACHINE (PTE_A | PTE_D)

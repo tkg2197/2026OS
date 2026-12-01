@@ -1,4 +1,4 @@
-"""Run the four README programs and extra Lab 6 cases in an isolated copy."""
+"""Run the four lab guide programs and extra Lab 6 cases in an isolated copy."""
 import argparse
 import re
 import shutil
@@ -55,7 +55,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--extended", action="store_true", help="also run the separate stress and fault cases")
     args = parser.parse_args()
-    readme = (ROOT / "README.md").read_text().split("## 测试用例", 1)[1]
+    readme = (ROOT / "LAB6-GUIDE.md").read_text().split("## 测试用例", 1)[1]
     official = re.findall(r"\x60{3}c\n(.*?)\x60{3}", readme, re.S)
     assert len(official) == 4
     cases = [
@@ -67,7 +67,10 @@ def main():
     ]
     if args.extended:
         cases.extend([
+            ("lazy fork", (TESTS / "lazy.c").read_text(), 3, {"lazy VM PASS": 1}),
             ("stress", (TESTS / "stress.c").read_text(), 8, {"LAB6 PASS": 1}),
+            ("queues", (TESTS / "queues.c").read_text(), 3, {"queues PASS": 1}),
+            ("ASID slot reuse", (TESTS / "asid_reuse.c").read_text(), 4, {"ASID reuse PASS": 1}),
             ("root fault", ROOT_FAULT, 2, {"user fault pid=1": 1, "CHILD SURVIVED ROOT FAULT": 1}),
         ])
 

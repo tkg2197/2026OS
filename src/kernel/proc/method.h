@@ -16,6 +16,7 @@ void proc_sleep(void *sleep_space, spinlock_t *lk); // 进程睡眠
 // Caller holds p->lk and is sleeping the current process.
 void proc_sleep_locked(proc_t *p, void *channel);
 void proc_wake_uart(void);
+void proc_wake_one(proc_t *p, void *channel); // Caller holds the condition lock.
 void proc_wakeup(void *sleep_space);                // 进程唤醒
 void proc_sched(void);                                  // 进程切换到调度器
 void proc_scheduler(void) __attribute__((noreturn));

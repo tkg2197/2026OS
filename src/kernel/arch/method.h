@@ -87,7 +87,7 @@ static inline uint64 r_stvec()
 // 写入satp寄存器
 static inline void w_satp(uint64 x)
 {
-    asm volatile("csrw satp, %0" : : "r"(x));
+    asm volatile("csrw satp, %0" : : "r"(x) : "memory");
 }
 
 // 读取satp寄存器
@@ -131,13 +131,20 @@ static inline uint64 r_time()
 // 打开设备中断
 static inline void intr_on()
 {
-    w_sstatus(r_sstatus() | SSTATUS_SIE);
+    asm volatile("csrsi sstatus, %0" : : "i"(SSTATUS_SIE) : "memory");
 }
 
-// 关闭设备中断
+// 关闭本核中断，返回原来的 SIE 状态。
+static inline int intr_save_off(void)
+{
+    uint64 old;
+    asm volatile("csrrci %0, sstatus, %1" : "=r"(old) : "i"(SSTATUS_SIE) : "memory");
+    return (old & SSTATUS_SIE) != 0;
+}
+
 static inline void intr_off()
 {
-    w_sstatus(r_sstatus() & ~SSTATUS_SIE);
+    intr_save_off();
 }
 
 // 设备中断是否打开
@@ -181,4 +188,10 @@ static inline uint64 r_ra()
 static inline void sfence_vma()
 {
     asm volatile("sfence.vma zero, zero" ::: "memory");
+}
+
+// User mappings are non-global. Call with a supported, nonzero ASID.
+static inline void sfence_vma_asid(uint64 asid)
+{
+    asm volatile("sfence.vma zero, %0" : : "r"(asid) : "memory");
 }

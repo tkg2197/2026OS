@@ -12,8 +12,7 @@
 // 带层数叠加的关中断
 void push_off(void)
 {
-    int old = intr_get();
-    intr_off();
+    int old = intr_save_off();
     cpu_t *cpu = mycpu();
     if (cpu->noff == 0)
         cpu->intena = old;
@@ -64,8 +63,12 @@ void spinlock_acquire(spinlock_t *lk)
 {
     push_off();
     assert(!spinlock_holding(lk), "recursive spinlock acquire");
-    while (__atomic_exchange_n(&lk->locked, 1, __ATOMIC_ACQUIRE))
-        ;
+    for (;;) {
+        while (__atomic_load_n(&lk->locked, __ATOMIC_RELAXED))
+            ;
+        if (__atomic_exchange_n(&lk->locked, 1, __ATOMIC_ACQUIRE) == 0)
+            break;
+    }
     __atomic_store_n(&lk->owner, r_tp(), __ATOMIC_RELAXED);
 }
 

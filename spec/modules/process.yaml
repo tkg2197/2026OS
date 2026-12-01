@@ -5,7 +5,8 @@ owns:
 - src/kernel/proc/type.h
 - src/kernel/proc/method.h
 state:
-  proc_list: N_PROC（32）个用户进程槽和一个专用 UART 工作线程槽；UNUSED、EMBRYO、SLEEPING、RUNNABLE、RUNNING、ZOMBIE状态由各自proc.lk保护。
+  proc_list: 32 个用户槽和一个 UART 工作线程槽，各槽的 lk 保护 UNUSED、EMBRYO、SLEEPING、RUNNABLE、RUNNING、ZOMBIE、REAPING 状态。
+  run_queues: 每个启用的 hart 有一条 FIFO 就绪队列。入队时先取进程锁，再取队列锁。调度器摘下队首、释放队列锁后才取进程锁。
   proc_t: 包含lk、state、pid、parent、exit_code、sleep_space、kstack、pgtbl、trapframe、heap_top、ustack_npage、mmap、context、name。
   cpus: 每hart的cpu_t含当前proc、scheduler上下文、noff中断关闭嵌套数和intena最外层关闭前的使能状态。
   context_t: 按ra、sp、s0至s11顺序存放14个uint64，与swtch的保存恢复布局一致。
@@ -14,6 +15,9 @@ state:
   wait_lock: 保护parent关系和wait检查条件至睡眠的同步；其锁序早于任意进程锁。
   proczero: 首进程及孤儿收养者；正常实验流程持续运行并回收子进程，若死亡则保留ZOMBIE槽直到重启。
 rules:
+- 内核保留 ASID 0。用户标签取进程槽号加一。标签不足时，高编号槽共享该 hart 的最后一个非零标签。
+- 各 hart 在首次使用、进程槽复用、共享标签换主或用户页表修改后，于下一次进入该地址空间前执行本地 ASID 刷新。调度锁保证同一进程至多在一个 hart 上运行。
+- 每个 hart 启动时探测可写 ASID 位。位数为零时，每次切换页表后执行全量本地刷新。
 - 一个进程至多在一个hart上RUNNING；每个进程槽拥有独立的一页内核栈及相邻不可访问的guard page。
 - EMBRYO尚不可调度；地址空间、trapframe、父子关系完整后才能发布为RUNNABLE。
 - 需要同时持有wait_lock和进程锁时，必须先获取wait_lock；不得持进程锁等待wait_lock。
@@ -49,14 +53,14 @@ functions:
       - 成功返回根；失败回收临时页表并返回NULL，trapframe 仍归调用者。
   proc_t *proc_alloc(void);:
     effects:
-      - 锁下选取 UNUSED 槽并标记 EMBRYO；分配 PID、trapframe、页表和初始上下文。
+      - 锁下将 UNUSED 槽标记为 EMBRYO，再解锁分配 PID、trapframe 和页表，设置初始上下文。
     post:
       - 成功带进程锁返回 EMBRYO，ctx.ra 为 proc_return。资源不足返回NULL，不泄漏资源或槽。
   void proc_free(proc_t *p);:
     pre:
       - 持有 p->lk，p 为未发布 EMBRYO 或已切离 CPU 的 ZOMBIE。回收 ZOMBIE 还需持有 wait_lock。
     effects:
-      - 释放页表、用户页、trapframe 和 mmap 节点；清空槽内动态状态，保留内核栈映射。
+      - 将槽标记为 REAPING，回收子进程时先解除父子关系。释放进程锁及回收者持有的 wait_lock 后销毁页表、释放用户页引用、trapframe 和 mmap 节点，最后恢复锁序并发布 UNUSED。
     post:
       - 槽标记 UNUSED 且进程锁仍由调用者持有。
   void proc_make_first(void);:
@@ -70,14 +74,14 @@ functions:
     pre:
       - 由调度器首次切入，持有当前 RUNNING 进程的锁，使用该进程的内核栈。
     effects:
-      - 释放进程锁，调用 trap_user_return。
+      - 在已启用的内核页表下，将内核 satp、该进程的内核栈顶和 trap_user_handler 写入 trapframe，再释放进程锁并调用 trap_user_return。
     post:
       - 进入用户态，永不返回。
   int proc_fork(void);:
     pre:
       - 当前进程为 RUNNING，独占自己的用户地址空间。
     effects:
-      - 预留子槽，复制用户页、trapframe、mmap 描述及元数据，子 a0 设为0；按 wait_lock 到子锁的顺序设置 parent 和 RUNNABLE。
+      - 在 EMBRYO 阶段解锁构建子页表与 mmap 描述，共享驻留页并为原可写页建立 COW 保护。复制用户寄存器并置子 a0 为 0，在 wait_lock 和子锁下设置 parent 并入队。
     post:
       - 父进程得到子 PID，子进程得到0；失败返回-1并回收全部未发布的资源。
   void proc_yield(void);:
@@ -98,7 +102,7 @@ functions:
     pre:
       - 本 hart 已启用内核页表、trap 与本地时钟。
     effects:
-      - 轮询用户槽和工作线程槽，锁下将 RUNNABLE 置为 RUNNING 并设置 cpu.proc，再切入进程；返回后清除 cpu.proc 并解锁。
+      - 从本 hart 的就绪队列取队首，空闲时尝试其他启用 hart 的队列。取得进程锁后标记 RUNNING 并记下当前 hart，供下次入队使用。切入前更新 trapframe 中的 hart ID，切回后清除 cpu.proc 并解锁。
     post:
       - 持续运行；空闲时等待中断。进程锁随 swtch 交接，同一进程不会同时在两个 hart 运行。
   swtch:
@@ -122,11 +126,11 @@ functions:
       - 逐个获取非当前进程的锁，匹配通道的 SLEEPING 进程改为 RUNNABLE。
     post:
       - 唤醒全部匹配的用户进程等待者；硬中断中可以调用。
-  void proc_try_wakeup(proc_t *p);:
+  void proc_wake_one(proc_t *p, void *channel);:
     pre:
-      - 调用者持有目标进程锁及 wait_lock。
+      - 定向唤醒时，调用者以条件锁串行化检查与睡眠登记。
     effects:
-      - 若目标正在自身地址通道等待子进程，标记 RUNNABLE。
+      - 取得目标进程锁，若状态为 SLEEPING 且通道匹配，将目标加入其就绪队列。
     post:
       - 其他通道或状态均保持原状。
   void proc_reparent(proc_t *parent);:

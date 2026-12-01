@@ -49,7 +49,7 @@ functions:
     - 仅计时 hart 调用，elapsed 为本次经过的正周期数。
     effects:
     - 以 relaxed 原子读写把 elapsed 加到 ticks。
-    - 通过 proc_wakeup(&ticks) 唤醒时钟等待者。
+    - 在睡眠队列锁下，按顺序摘下本次到期的进程并逐个唤醒，遇到首个未到期进程即停止。
   "uint64 timer_get_ticks(void);":
     post:
     - 一次 relaxed 原子读取返回共享 tick 快照。
@@ -129,6 +129,6 @@ functions:
     pre:
       - 当前进程可以睡眠，调用者未持有自旋锁。
     effects:
-      - 在当前进程锁下检查 tick 差并进入 &ticks 通道睡眠；唤醒者用同一进程锁检查睡眠状态。
+      - 在睡眠队列锁下按距离当前 tick 的无符号差值插入截止时间，相同截止时间按登记顺序排列。通过 proc_sleep 交接锁并等待到期。
     post:
       - 无符号 tick 差达到 ntick 后解锁返回，ntick=0 不进入睡眠。

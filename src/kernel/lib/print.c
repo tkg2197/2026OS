@@ -2,7 +2,7 @@
 
 #include "mod.h"
 
-static char digits[] = "0123456789abcdef";
+static const char digits[] = "0123456789abcdef";
 
 /* printf的自旋锁 */
 static spinlock_t print_lk;
@@ -179,23 +179,21 @@ void printf(const char *fmt, ...)
     spinlock_release(&print_lk);
 }
 
-/* 如果发生panic, UART的停止标志 */
-volatile int panicked = 0;
+int panicked;
 
-/* 报错并终止输出 */
 void panic(const char *s)
 {
     intr_off();
-    // Report invariants even when the current hart already holds print_lk.
-    const char *prefix = "panic: ";
-    while (*prefix)
-        uart_putc_raw(*prefix++);
-    while (s && *s)
-        uart_putc_raw(*s++);
-    uart_putc_raw('\n');
-    panicked = 1;
-    while (1)
-        ;
+    if (__atomic_exchange_n(&panicked, 1, __ATOMIC_RELAXED) == 0) {
+        const char *prefix = "panic: ";
+        while (*prefix)
+            uart_putc_emergency(*prefix++);
+        while (s && *s)
+            uart_putc_emergency(*s++);
+        uart_putc_emergency('\n');
+    }
+    for (;;)
+        asm volatile("wfi");
 }
 
 /* 如果不满足条件, 则调用panic */

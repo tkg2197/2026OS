@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include "mod.h"
 #include "initcode.h"
 
@@ -9,6 +10,53 @@ static proc_t *proczero;
 static spinlock_t pid_lock;
 static spinlock_t wait_lock;
 static uint32 next_pid;
+
+static struct run_queue {
+    spinlock_t lk;
+    proc_t *head;
+    proc_t *tail;
+} __attribute__((aligned(64))) run_queues[NCPU];
+
+// All runnable transitions enqueue exactly once, with p->lk held.
+static void make_runnable(proc_t *p)
+{
+    assert(spinlock_holding(&p->lk) &&
+           (p->state == EMBRYO || p->state == RUNNING || p->state == SLEEPING),
+           "make_runnable state");
+    struct run_queue *q = &run_queues[p->last_hart];
+    spinlock_acquire(&q->lk);
+    p->state = RUNNABLE;
+    p->run_next = NULL;
+    if (q->tail)
+        q->tail->run_next = p;
+    else
+        q->head = p;
+    q->tail = p;
+    spinlock_release(&q->lk);
+}
+
+static proc_t *next_runnable(int hart)
+{
+    int victim = hart;
+    do {
+        struct run_queue *q = &run_queues[victim];
+        spinlock_acquire(&q->lk);
+        proc_t *p = q->head;
+        if (p) {
+            q->head = p->run_next;
+            if (!q->head)
+                q->tail = NULL;
+            p->run_next = NULL;
+        }
+        spinlock_release(&q->lk);
+        // The dequeue reserves p. Never wait for p->lk under a queue lock.
+        if (p)
+            return p;
+        if (++victim == HART_LIMIT)
+            victim = FIRST_HART;
+    } while (victim != hart);
+    return NULL;
+}
 
 pgtbl_t proc_pgtbl_init(uint64 trapframe)
 {
@@ -61,7 +109,7 @@ void proc_wake_uart(void)
     proc_t *p = &proc_list[UART_WORKER_SLOT];
     spinlock_acquire(&p->lk);
     if (p->state == SLEEPING)
-        p->state = RUNNABLE;
+        make_runnable(p);
     spinlock_release(&p->lk);
 }
 
@@ -70,6 +118,8 @@ void proc_init(void)
     spinlock_init(&pid_lock, "pid");
     spinlock_init(&wait_lock, "wait");
     next_pid = 1;
+    for (int i = FIRST_HART; i < HART_LIMIT; i++)
+        spinlock_init(&run_queues[i].lk, "run queue");
     for (int i = 0; i < N_SCHED_SLOTS; i++)
     {
         proc_t *p = &proc_list[i];
@@ -80,7 +130,11 @@ void proc_init(void)
     proc_t *worker = &proc_list[UART_WORKER_SLOT];
     worker->ctx.ra = (uint64)uart_worker_entry;
     worker->ctx.sp = worker->kstack + PGSIZE;
-    worker->state = RUNNABLE;
+    spinlock_acquire(&worker->lk);
+    worker->state = EMBRYO;
+    worker->last_hart = mycpuid();
+    make_runnable(worker);
+    spinlock_release(&worker->lk);
 }
 
 static int alloc_pid(void)
@@ -106,6 +160,11 @@ proc_t *proc_alloc(void)
 
 found:
     p->state = EMBRYO;
+    p->last_hart = mycpuid();
+    spinlock_release(&p->lk);
+    // Only the creator can access resources in an unpublished slot.
+    p->slot_asid = (uint16)(p - proc_list + 1);
+    p->tlb_clean_harts = 0; // A recycled slot can still be cached on any hart.
     p->pid = alloc_pid();
     if (p->pid < 0)
         goto fail;
@@ -117,9 +176,11 @@ found:
         goto fail;
 
     p->ctx = (context_t){ .ra = (uint64)proc_return, .sp = p->kstack + PGSIZE };
+    spinlock_acquire(&p->lk);
     return p;
 
 fail:
+    spinlock_acquire(&p->lk);
     proc_free(p);
     spinlock_release(&p->lk);
     return NULL;
@@ -130,6 +191,14 @@ void proc_free(proc_t *p)
     assert(spinlock_holding(&p->lk) &&
            (p->state == EMBRYO || p->state == ZOMBIE), "proc_free state");
     assert(p->state != ZOMBIE || spinlock_holding(&wait_lock), "proc_free wait lock");
+
+    bool reaping_child = p->state == ZOMBIE;
+    if (reaping_child)
+        p->parent = NULL;
+    p->state = REAPING;
+    spinlock_release(&p->lk);
+    if (reaping_child)
+        spinlock_release(&wait_lock);
 
     uvm_destroy_pgtbl(p->pgtbl);
     if (p->tf)
@@ -150,8 +219,10 @@ void proc_free(proc_t *p)
     p->sleep_space = NULL;
     p->name[0] = '\0';
     p->ctx = (context_t){0};
-    if (p->state == ZOMBIE)
-        p->parent = NULL;
+    // Restore the caller's lock contract before making the slot reusable.
+    if (reaping_child)
+        spinlock_acquire(&wait_lock);
+    spinlock_acquire(&p->lk);
     p->state = UNUSED;
 }
 
@@ -160,21 +231,29 @@ void proc_make_first(void)
     proc_t *p = proc_alloc();
     if (!p)
         panic("cannot allocate proczero");
+    spinlock_release(&p->lk);
     if (load_initcode(p) < 0)
     {
+        spinlock_acquire(&p->lk);
         proc_free(p);
         spinlock_release(&p->lk);
         panic("cannot load proczero");
     }
     memmove(p->name, "proczero", sizeof("proczero"));
     proczero = p;
-    p->state = RUNNABLE;
+    spinlock_acquire(&p->lk);
+    make_runnable(p);
     spinlock_release(&p->lk);
 }
 
 void proc_return(void)
 {
-    spinlock_release(&myproc()->lk);
+    proc_t *p = myproc();
+    // First dispatch runs with the shared kernel page table active.
+    p->tf->user_to_kern_satp = r_satp();
+    p->tf->user_to_kern_sp = p->kstack + PGSIZE;
+    p->tf->user_to_kern_trapvector = (uint64)trap_user_handler;
+    spinlock_release(&p->lk);
     trap_user_return();
 }
 
@@ -200,28 +279,32 @@ int proc_fork(void)
     proc_t *child = proc_alloc();
     if (!child)
         return -1;
+    spinlock_release(&child->lk);
 
     if (copy_mmap(child, parent->mmap) < 0 ||
         uvm_copy_pgtbl(parent->pgtbl, child->pgtbl, parent->heap_top,
                       parent->ustack_npage, parent->mmap) < 0)
     {
+        spinlock_acquire(&child->lk);
         proc_free(child);
         spinlock_release(&child->lk);
         return -1;
     }
     child->heap_top = parent->heap_top;
     child->ustack_npage = parent->ustack_npage;
-    *child->tf = *parent->tf;
+    // Only the user PC and the general registers (ra through t6) are inherited.
+    child->tf->user_to_kern_epc = parent->tf->user_to_kern_epc;
+    memmove(&child->tf->ra, &parent->tf->ra,
+            sizeof(trapframe_t) - offsetof(trapframe_t, ra));
     child->tf->a0 = 0;
     memmove(child->name, parent->name, sizeof(child->name));
     int pid = child->pid;
-    spinlock_release(&child->lk);
 
     // While EMBRYO, the child can neither run nor be reaped.
     spinlock_acquire(&wait_lock);
     spinlock_acquire(&child->lk);
     child->parent = parent;
-    child->state = RUNNABLE;
+    make_runnable(child);
     spinlock_release(&child->lk);
     spinlock_release(&wait_lock);
 #ifdef LAB6_TRACE
@@ -230,20 +313,18 @@ int proc_fork(void)
     return pid;
 }
 
-// 调用者已持有 wait_lock 和 p->lk。wait() 在父进程自己的地址上睡眠。
-static void proc_try_wakeup(proc_t *p)
+void proc_wake_one(proc_t *p, void *channel)
 {
-    if (p->state == SLEEPING && p->sleep_space == p)
-        p->state = RUNNABLE;
+    spinlock_acquire(&p->lk);
+    if (p->state == SLEEPING && p->sleep_space == channel)
+        make_runnable(p);
+    spinlock_release(&p->lk);
 }
 
 static void wake_waiter(proc_t *p)
 {
-    if (!p)
-        return;
-    spinlock_acquire(&p->lk);
-    proc_try_wakeup(p);
-    spinlock_release(&p->lk);
+    if (p)
+        proc_wake_one(p, p);
 }
 
 static void proc_reparent(proc_t *parent)
@@ -343,10 +424,7 @@ void proc_wakeup(void *sleep_space)
     {
         if (p == caller)
             continue;
-        spinlock_acquire(&p->lk);
-        if (p->state == SLEEPING && p->sleep_space == sleep_space)
-            p->state = RUNNABLE;
-        spinlock_release(&p->lk);
+        proc_wake_one(p, sleep_space);
     }
 }
 
@@ -355,7 +433,7 @@ void proc_yield(void)
     proc_t *p = myproc();
     spinlock_acquire(&p->lk);
     assert(p->state == RUNNING, "proc_yield state");
-    p->state = RUNNABLE;
+    make_runnable(p);
     proc_sched();
     spinlock_release(&p->lk);
 }
@@ -375,29 +453,28 @@ void proc_sched(void)
 void proc_scheduler(void)
 {
     cpu_t *cpu = mycpu();
+    const uint64 hartid = r_tp();
     cpu->proc = NULL;
     for (;;)
     {
-        // Give pending interrupts a chance to run before the scan. Keep
-        // interrupts off across scan -> wfi so a pending tick wakes wfi.
+        // Service pending interrupts, then keep them masked from dequeue to wfi.
         intr_on();
         intr_off();
-        bool ran = false;
-        for (proc_t *p = proc_list; p < proc_list + N_SCHED_SLOTS; p++)
-        {
-            spinlock_acquire(&p->lk);
-            if (p->state == RUNNABLE)
-            {
-                p->state = RUNNING;
-                cpu->proc = p;
-                asm volatile("fence.i" ::: "memory");
-                swtch(&cpu->ctx, &p->ctx);
-                cpu->proc = NULL;
-                ran = true;
-            }
-            spinlock_release(&p->lk);
-        }
-        if (!ran)
+        proc_t *p = next_runnable(hartid);
+        if (!p) {
             asm volatile("wfi");
+            continue;
+        }
+        spinlock_acquire(&p->lk);
+        assert(p->state == RUNNABLE, "run queue state");
+        p->last_hart = hartid;
+        p->state = RUNNING;
+        cpu->proc = p;
+        if (p->tf && p->tf->user_to_kern_hartid != hartid)
+            p->tf->user_to_kern_hartid = hartid;
+        asm volatile("fence.i" ::: "memory");
+        swtch(&cpu->ctx, &p->ctx);
+        cpu->proc = NULL;
+        spinlock_release(&p->lk);
     }
 }

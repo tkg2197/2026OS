@@ -2,15 +2,13 @@
 
 static alloc_region_t kern_region, user_region;
 
-// A free-page bit lets pmem_free catch double frees without scanning the list.
+// Each entry is protected by the lock for the physical page's region.
 #define MANAGED_PAGES ((128ul << 20) / PGSIZE)
-static uint32 free_pages[MANAGED_PAGES / 32];
+static uint32 refs[MANAGED_PAGES];
 
-static uint32 *free_word(uint64 page, uint32 *mask)
+static uint32 *page_refs(uint64 page)
 {
-    uint64 index = (page - KERNEL_BASE) / PGSIZE;
-    *mask = 1u << (index % 32);
-    return &free_pages[index / 32];
+    return &refs[(page - KERNEL_BASE) / PGSIZE];
 }
 
 bool check_inkernel(uint64 page)
@@ -24,8 +22,10 @@ static void init_region(alloc_region_t *region, uint64 begin, uint64 end,
     region->begin = begin;
     region->end = end;
     spinlock_init(&region->lk, name);
-    for (uint64 page = begin; page < end; page += PGSIZE)
+    for (uint64 page = begin; page < end; page += PGSIZE) {
+        *page_refs(page) = 1;
         pmem_free(page, in_kernel);
+    }
 }
 
 void pmem_init(void)
@@ -58,9 +58,7 @@ void *pmem_alloc(bool in_kernel)
     page_node_t *page = region->list_head.next;
     if (page)
     {
-        uint32 mask;
-        uint32 *word = free_word((uint64)page, &mask);
-        __atomic_fetch_and(word, ~mask, __ATOMIC_RELAXED);
+        *page_refs((uint64)page) = 1;
         region->list_head.next = page->next;
         region->allocable--;
     }
@@ -70,16 +68,39 @@ void *pmem_alloc(bool in_kernel)
     return page;
 }
 
+void pmem_share_user(uint64 page)
+{
+    assert(page >= user_region.begin && page < user_region.end && page % PGSIZE == 0,
+           "pmem_share_user: invalid page");
+    spinlock_acquire(&user_region.lk);
+    uint32 *count = page_refs(page);
+    assert(*count && *count != (uint32)-1, "pmem_share_user: refcount");
+    ++*count;
+    spinlock_release(&user_region.lk);
+}
+
+// The caller owns a mapping. If it is the last one, only this address
+// space can create another reference, and the process serializes its edits.
+bool pmem_user_exclusive(uint64 page)
+{
+    spinlock_acquire(&user_region.lk);
+    bool exclusive = *page_refs(page) == 1;
+    spinlock_release(&user_region.lk);
+    return exclusive;
+}
+
 void pmem_free(uint64 page, bool in_kernel)
 {
     alloc_region_t *region = in_kernel ? &kern_region : &user_region;
     assert(page >= region->begin && page < region->end &&
            page % PGSIZE == 0, "pmem_free: invalid page");
     spinlock_acquire(&region->lk);
-    uint32 mask;
-    uint32 *word = free_word(page, &mask);
-    assert(!(__atomic_fetch_or(word, mask, __ATOMIC_RELAXED) & mask),
-           "pmem_free: double free");
+    uint32 *count = page_refs(page);
+    assert(*count, "pmem_free: double free");
+    if (--*count) {
+        spinlock_release(&region->lk);
+        return;
+    }
     page_node_t *node = (page_node_t *)page;
     memset(node, 1, PGSIZE);
     node->next = region->list_head.next;

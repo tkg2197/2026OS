@@ -36,9 +36,11 @@ extern uint64 boot_hartid;
 #ifdef VISIONFIVE2
 #define NCPU 5
 #define FIRST_HART 1
+#define HART_LIMIT NCPU
 #else
 #define NCPU 2
 #define FIRST_HART 0
+#define HART_LIMIT QEMU_HARTS
 #endif
 
 /* SBI Hart State Management extension */

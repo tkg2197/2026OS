@@ -3,8 +3,8 @@
 #include "mod.h"
 #include "../proc/mod.h"
 
-// from printf.c 终止输出的标志
-extern volatile int panicked;
+// panic 开始后停止普通输出。
+extern int panicked;
 
 enum { RX_CAPACITY = 512, RX_BATCH = 32, TX_FIFO_BURST = 16 };
 static uint8 rx_ring[RX_CAPACITY];
@@ -56,9 +56,10 @@ unsigned int uart_try_write(const char *buf, unsigned int len)
     return n;
 }
 
-// Panic output can run even when the current hart has no valid CPU slot.
 void uart_putc_raw(int c)
 {
+    while (__atomic_load_n(&panicked, __ATOMIC_RELAXED))
+        ;
     while ((ReadReg(LSR) & LSR_TX_IDLE) == 0)
         ;
     WriteReg(THR, (uint8)c);
@@ -67,10 +68,19 @@ void uart_putc_raw(int c)
 void uart_putc_sync(int c)
 {
     push_off();
-    while (panicked)
-        ;
     uart_putc_raw(c);
     pop_off();
+}
+
+// panic 可能发生在持锁期间；UART 故障时每个字符最多轮询有限次。
+void uart_putc_emergency(int c)
+{
+    for (int i = 0; i < 1000000; i++) {
+        if (ReadReg(LSR) & LSR_TX_IDLE) {
+            WriteReg(THR, (uint8)c);
+            return;
+        }
+    }
 }
 
 // 单个字符输入

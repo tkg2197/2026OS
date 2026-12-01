@@ -1,8 +1,40 @@
-#include "mod.h"
+#include "vm_internal.h"
+
+static int cow_write(pgtbl_t table, pte_t *entry)
+{
+    pte_t old = *entry;
+    if ((old & (PTE_V | PTE_U | PTE_COW)) != (PTE_V | PTE_U | PTE_COW))
+        return -1;
+    uint64 pa = PTE_TO_PA(old);
+    pte_t flags = (PTE_FLAGS(old) & ~PTE_COW) | PTE_W;
+    if (pmem_user_exclusive(pa)) {
+        *entry = PA_TO_PTE(pa) | flags;
+        vm_sync_table(table);
+        return 0;
+    }
+    void *copy = pmem_alloc(false);
+    if (!copy)
+        return -1;
+    memmove(copy, (const void *)pa, PGSIZE);
+    *entry = PA_TO_PTE(copy) | flags;
+    vm_sync_table(table);
+    if (flags & PTE_X)
+        asm volatile("fence.i" ::: "memory");
+    pmem_free(pa, false);
+    return 0;
+}
 
 static uint64 user_pa(pgtbl_t pgtbl, uint64 va, int perm)
 {
     pte_t *pte = vm_getpte(pgtbl, va, false);
+    if (!pte || !(*pte & PTE_V)) {
+        proc_t *p = myproc();
+        if (!p || p->pgtbl != pgtbl || uvm_lazy_fault(va, perm) < 0)
+            return 0;
+        pte = vm_getpte(pgtbl, va, false);
+    }
+    if (pte && perm == PTE_W && (*pte & PTE_COW) && cow_write(pgtbl, pte) < 0)
+        return 0;
     int required = PTE_V | PTE_U | perm;
     if (!pte || (*pte & required) != required)
         return 0;
@@ -68,46 +100,103 @@ int uvm_copyin_str(pgtbl_t pgtbl, uint64 dst, uint64 src, uint32 maxlen)
     return -1;
 }
 
-static int stage_range(pgtbl_t pgtbl, pgtbl_t source, uint64 begin,
-                       uint64 end, int perm)
+// Walk each populated leaf table once. For a sparse source, an absent
+// upper-level entry skips its entire subtree without allocating in the copy.
+static int stage_range(vm_txn_t *tx, pgtbl_t source, uint64 va, uint64 end,
+                       int perm, bool sparse)
 {
-    for (uint64 va = begin; va < end; va += PGSIZE)
-    {
-        uint64 pa = 0;
-        if (source)
-        {
-            pte_t *pte = vm_getpte(source, va, false);
-            if (!pte || (*pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U))
+    while (va < end) {
+        pte_t *src = NULL;
+        if (source) {
+            int level;
+            src = vm_lookup(source, va, &level);
+            if (!src)
                 return -1;
-            pa = PTE_TO_PA(*pte);
-            perm = *pte & PTE_PERM;
+            if (level) {
+                if (!sparse || (*src & PTE_V))
+                    return -1;
+                uint64 span = 1ul << VA_SHIFT(level);
+                va = MIN(end, ALIGN_DOWN(va, span) + span);
+                continue;
+            }
         }
-        void *page = pmem_alloc(false);
-        if (!page)
-            return -1;
-        if (source)
-            memmove(page, (const void *)pa, PGSIZE);
-        if (vm_stage_page(pgtbl, va, (uint64)page, perm) < 0)
-        {
-            pmem_free((uint64)page, false);
-            return -1;
+        uint64 span = 1ul << VA_SHIFT(1);
+        uint64 limit = MIN(end, ALIGN_DOWN(va, span) + span);
+        pte_t *dst = NULL;
+        for (; va < limit; va += PGSIZE) {
+            pte_t old = src ? *src++ : 0;
+            if (source && !(old & PTE_V) && sparse)
+                continue;
+            if (source) {
+                if ((old & (PTE_V | PTE_U)) != (PTE_V | PTE_U) || PTE_CHECK(old))
+                    return -1;
+                perm = old & (PTE_PERM | PTE_COW);
+                if (perm & PTE_W)
+                    perm = (perm & ~PTE_W) | PTE_COW;
+            }
+            unsigned slot = VA_TO_VPN(va, 0);
+            if (!dst) {
+                pte_t *entry = vm_stage_table(tx, va);
+                if (!entry)
+                    return -1;
+                dst = entry - slot;
+            }
+            if (dst[slot] & PTE_V)
+                return -1;
+            uint64 pa;
+            if (source) {
+                pa = PTE_TO_PA(old);
+                pmem_share_user(pa);
+            } else {
+                pa = (uint64)pmem_alloc(false);
+                if (!pa)
+                    return -1;
+            }
+            if (vm_stage_leaf(tx, &dst[slot], pa, perm) < 0) {
+                pmem_free(pa, false);
+                return -1;
+            }
         }
     }
     return 0;
 }
 
-static int alloc_range(pgtbl_t pgtbl, uint64 begin, uint64 end, int perm)
+static int alloc_range(pgtbl_t root, uint64 begin, uint64 end, int perm)
 {
-    if (begin == end)
-        return 0;
-    int result = stage_range(pgtbl, NULL, begin, end, perm);
-    vm_finish(pgtbl, result == 0, true);
+    vm_txn_t tx;
+    vm_begin(&tx, root, true);
+    int result = stage_range(&tx, NULL, begin, end, perm, false);
+    vm_finish(&tx, result == 0);
     return result;
 }
 
 static uint64 region_end(const mmap_region_t *node)
 {
     return node->begin + (uint64)node->npages * PGSIZE;
+}
+
+// Hardware faults and kernel copies use the same reservation permissions.
+int uvm_lazy_fault(uint64 va, int access)
+{
+    proc_t *p = myproc();
+    int perm = 0;
+    if (va >= USER_HEAP_BASE && va < p->heap_top)
+        perm = PTE_U | PTE_R | PTE_W;
+    else if (va >= MMAP_BEGIN && va < MMAP_END) {
+        for (mmap_region_t *node = p->mmap; node && node->begin <= va; node = node->next)
+            if (va < region_end(node)) {
+                perm = node->perm;
+                break;
+            }
+    }
+    if (!(perm & access))
+        return -1;
+    uint64 base = ALIGN_DOWN(va, PGSIZE);
+    if (alloc_range(p->pgtbl, base, base + PGSIZE, perm) < 0)
+        return -1;
+    if (perm & PTE_X)
+        asm volatile("fence.i" ::: "memory");
+    return 0;
 }
 
 void uvm_show_mmaplist(mmap_region_t *mmap)
@@ -171,13 +260,6 @@ uint64 uvm_mmap(uint64 begin, uint32 npages, int perm)
         if (!node)
             return 0;
     }
-    if (alloc_range(p->pgtbl, begin, begin + size, perm) < 0)
-    {
-        if (node)
-            mmap_region_free(node);
-        return 0;
-    }
-
     if (join_prev)
     {
         prev->npages += npages;
@@ -238,7 +320,7 @@ int uvm_munmap(uint64 begin, uint32 npages)
                                  .perm = first->perm, .next = first->next };
     }
 
-    vm_unmappages(p->pgtbl, begin, size, true);
+    vm_unmap_sparse(p->pgtbl, begin, size);
     if (right)
     {
         first->npages = (begin - first->begin) / PGSIZE;
@@ -268,24 +350,20 @@ int uvm_munmap(uint64 begin, uint32 npages)
 
 uint64 uvm_heap_grow(pgtbl_t pgtbl, uint64 cur, uint32 len)
 {
-    if (cur < USER_HEAP_BASE || cur > MMAP_BEGIN || len > MMAP_BEGIN - cur)
+    if (!pgtbl || cur < USER_HEAP_BASE || cur > MMAP_BEGIN || len > MMAP_BEGIN - cur)
         return -1;
-    uint64 end = cur + len;
-    if (alloc_range(pgtbl, ALIGN_UP(cur, PGSIZE), ALIGN_UP(end, PGSIZE),
-                    PTE_R | PTE_W | PTE_U) < 0)
-        return -1;
-    return end;
+    return cur + len;
 }
 
 uint64 uvm_heap_ungrow(pgtbl_t pgtbl, uint64 cur, uint32 len)
 {
-    if (cur < USER_HEAP_BASE || cur > MMAP_BEGIN || len > cur - USER_HEAP_BASE)
+    if (!pgtbl || cur < USER_HEAP_BASE || cur > MMAP_BEGIN || len > cur - USER_HEAP_BASE)
         return -1;
     uint64 end = cur - len;
     uint64 from = ALIGN_UP(end, PGSIZE);
     uint64 to = ALIGN_UP(cur, PGSIZE);
     if (from < to)
-        vm_unmappages(pgtbl, from, to - from, true);
+        vm_unmap_sparse(pgtbl, from, to - from);
     return end;
 }
 
@@ -303,6 +381,39 @@ int64 uvm_ustack_grow(pgtbl_t pgtbl, uint64 old_pages, uint64 fault_addr)
     return (USER_STACK_TOP - base) / PGSIZE;
 }
 
+int uvm_user_fault(uint64 va, int access)
+{
+    proc_t *p = myproc();
+    pte_t *entry = vm_getpte(p->pgtbl, va, false);
+    if (entry && (*entry & PTE_V))
+        return access == PTE_W ? cow_write(p->pgtbl, entry) : -1;
+    if (va < MMAP_END)
+        return uvm_lazy_fault(va, access);
+    if (access == PTE_X)
+        return -1;
+    int64 pages = uvm_ustack_grow(p->pgtbl, p->ustack_npage, va);
+    if (pages < 0)
+        return -1;
+    printf("stack: %d -> %d pages\n", (int)p->ustack_npage, (int)pages);
+    p->ustack_npage = pages;
+    return 0;
+}
+
+// The source is quiescent in fork and the child is still private. Revoke
+// write permissions only after all fallible child mappings have succeeded.
+static void protect_shared_pages(pgtbl_t table, int level)
+{
+    for (unsigned i = 0; i < PGSIZE / sizeof(pte_t); i++) {
+        pte_t entry = table[i];
+        if (!(entry & PTE_V))
+            continue;
+        if (level && PTE_CHECK(entry))
+            protect_shared_pages((pgtbl_t)PTE_TO_PA(entry), level - 1);
+        else if ((entry & (PTE_W | PTE_U)) == (PTE_W | PTE_U))
+            table[i] = (entry & ~PTE_W) | PTE_COW;
+    }
+}
+
 int uvm_copy_pgtbl(pgtbl_t old, pgtbl_t new, uint64 heap_top,
                    uint64 stack_pages, mmap_region_t *mmap)
 {
@@ -310,20 +421,25 @@ int uvm_copy_pgtbl(pgtbl_t old, pgtbl_t new, uint64 heap_top,
         heap_top > MMAP_BEGIN || stack_pages > (USER_STACK_TOP - MMAP_END) / PGSIZE)
         return -1;
 
-    if (stage_range(new, old, USER_BASE, ALIGN_UP(heap_top, PGSIZE), 0) < 0)
+    vm_txn_t tx;
+    vm_begin(&tx, new, true);
+    if (stage_range(&tx, old, USER_BASE, USER_HEAP_BASE, 0, false) < 0 ||
+        stage_range(&tx, old, USER_HEAP_BASE, ALIGN_UP(heap_top, PGSIZE), 0, true) < 0)
         goto fail;
     uint64 stack_base = USER_STACK_TOP - stack_pages * PGSIZE;
-    if (stage_range(new, old, stack_base, USER_STACK_TOP, 0) < 0)
+    if (stage_range(&tx, old, stack_base, USER_STACK_TOP, 0, false) < 0)
         goto fail;
     for (; mmap; mmap = mmap->next) {
-        if (stage_range(new, old, mmap->begin, region_end(mmap), 0) < 0)
+        if (stage_range(&tx, old, mmap->begin, region_end(mmap), 0, true) < 0)
             goto fail;
     }
 
-    vm_finish(new, true, true);
+    vm_finish(&tx, true);
+    protect_shared_pages(old, 2);
+    vm_sync_table(old);
     return 0;
 
 fail:
-    vm_finish(new, false, true);
+    vm_finish(&tx, false);
     return -1;
 }

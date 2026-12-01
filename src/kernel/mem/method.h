@@ -5,6 +5,8 @@
 bool check_inkernel(uint64 page);
 void pmem_init(void);
 void *pmem_alloc(bool in_kernel);
+void pmem_share_user(uint64 page);
+bool pmem_user_exclusive(uint64 page);
 void pmem_free(uint64 page, bool in_kernel);
 
 /* kvm.c: 内核态虚拟内存管理 + 页表通用函数 */
@@ -14,8 +16,6 @@ int vm_mappages(pgtbl_t pgtbl, uint64 va, uint64 pa, uint64 len, int perm);
 void vm_unmappages(pgtbl_t pgtbl, uint64 va, uint64 len, bool freeit);
 void vm_freewalk(pgtbl_t pgtbl);
 bool vm_valid_perm(int perm);
-int vm_stage_page(pgtbl_t pgtbl, uint64 va, uint64 pa, int perm);
-void vm_finish(pgtbl_t pgtbl, bool commit, bool free_data);
 void vm_print(pgtbl_t pgtbl);
 void kvm_init();
 void kvm_inithart();
@@ -25,6 +25,8 @@ void kvm_inithart();
 int uvm_copyin(pgtbl_t pgtbl, uint64 dst, uint64 src, uint32 len);
 int uvm_copyout(pgtbl_t pgtbl, uint64 dst, uint64 src, uint32 len);
 int uvm_copyin_str(pgtbl_t pgtbl, uint64 dst, uint64 src, uint32 maxlen);
+int uvm_lazy_fault(uint64 va, int access);
+int uvm_user_fault(uint64 va, int access);
 void uvm_show_mmaplist(mmap_region_t *mmap);
 uint64 uvm_mmap(uint64 begin, uint32 npages, int perm);
 int uvm_munmap(uint64 begin, uint32 npages);
