@@ -94,10 +94,7 @@ def main():
             shutil.copyfile(image, args.vf2_output / f"lab5-{name}.bin")
 
     user = ROOT / "src/user/initcode.c"
-    readme = (ROOT / "README.md").read_text()
-    extract = lambda part: re.findall(r"\x60{3}c\n(.*?)\x60{3}", part, re.S)
-    brk, stack = extract(readme.split("## 测试2：", 1)[1].split("## 任务3:", 1)[0])
-    mmap = extract(readme.split("## 测试4:", 1)[1].split("## 任务5:", 1)[0])[0]
+    tests = ROOT / "tests/lab5"
 
     with tempfile.TemporaryDirectory(prefix="os2026-lab5-") as temp:
         source = Path(temp)
@@ -108,9 +105,10 @@ def main():
         initcode = source / "src/user/initcode.c"
         cases = [
             ("copy", user.read_text(), ["1 2 3 4 5", "hello, world"]),
-            ("brk", brk, ["0x000000000000b000", "0x0000000000006000"]),
-            ("stack", stack, ["hello", "world", "stack: 1 ->"]),
-            ("mmap", mmap, ["mmap:", "pgtbl:"]),
+            ("brk", (tests / "brk.c").read_text(), ["0x000000000000b000", "0x0000000000006000"]),
+            ("stack", (tests / "stack.c").read_text(), ["hello", "world", "stack: 1 ->"]),
+            ("mmap", (tests / "mmap.c").read_text(), ["mmap:", "pgtbl:"]),
+            ("lazy", (tests / "lazy.c").read_text(), ["lazy VM PASS"]),
             ("ASID-remap", (ROOT / "tests/lab5/asid_remap.c").read_text(), ["ASID remap PASS"]),
         ]
         for name, program, markers in cases:

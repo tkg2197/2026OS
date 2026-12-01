@@ -10,8 +10,8 @@ rules:
   - 地址和长度运算先检查上界及溢出，再进行加法、乘法或页对齐；用户请求非法和资源耗尽返回失败，所有权、页表结构等内核不变量损坏才panic。
   - 用户页必须为有效叶项并带PTE_U；读取需要PTE_R，写入需要PTE_W；禁止通过copy访问trampoline或trapframe。
   - heap、stack、mmap及页表复制只有完整成功后才发布新状态；失败保留操作前已发布映射和元数据并释放本次临时资源，临时资源如何组织由实现决定。
-  - 用户复制逐页验证后复制该页片段；后续页面失败可留下已复制前缀，不承诺回滚目标内容。
-  - 每个mmap链只含非空页对齐区间，按begin递增且互不重叠；权限相同的相邻区间合并；链描述的映射必须与页表一致。
+  - 用户复制首次访问当前进程的堆或 mmap 保留页时，按读写权限分配清零页。用户复制逐页验证后复制该页片段；后续页面失败可留下已复制前缀，不承诺回滚目标内容。
+  - 每个mmap链只含非空页对齐区间，按begin递增且互不重叠；权限相同的相邻区间合并；节点登记保留区间和权限，首次合法访问时建立对应叶项。
   - mmap及堆栈事务由调用者在当前进程独占地址空间修改上下文中执行；节点池分配回收受自身锁保护。
   - 用户页表销毁不释放trampoline和trapframe物理页；进程另行回收trapframe、内核栈及mmap节点，任何资源只回收一次。
 functions:
@@ -28,7 +28,7 @@ functions:
     effects:
       - 逐页检查 V、U、W，再将内核内容写入用户物理页。
     post:
-      - 全部成功或 len=0 返回0；无效范围、缺页或权限不足返回-1，可保留已写前缀。
+      - 全部成功或 len=0 返回0；无效范围、分配失败或权限不足返回-1，可保留已写前缀。
   'int uvm_copyin_str(pgtbl_t pgtbl, uint64 dst, uint64 src, uint32 maxlen);':
     pre:
       - 内核目标缓冲区至少有 maxlen 字节。
@@ -40,14 +40,14 @@ functions:
     pre:
       - cur_heap_top 表示当前已发布的逻辑堆顶。
     effects:
-      - 验证上界，分配并映射新堆顶跨越的页；同页内变化无需映射。
+      - 验证上界并计算新逻辑堆顶。用户首次读写保留页时分配物理页。
     post:
-      - 成功返回精确字节位置；越界或资源不足返回(uint64)-1，保留原页表。
+      - 成功返回精确字节位置；参数无效时返回(uint64)-1。
   'uint64 uvm_heap_ungrow(pgtbl_t pgtbl, uint64 cur_heap_top, uint32 len);':
     pre:
       - cur_heap_top 表示当前已发布的逻辑堆顶，进程正在内核页表下运行。
     effects:
-      - 保留新堆顶以下仍用到的页，解除并回收整个不再使用的页。
+      - 保留新堆顶以下仍用到的页，回收范围内已经分配的整页，跳过尚未访问的保留页。
     post:
       - 成功返回新堆顶；低于 USER_HEAP_BASE 或非法旧堆顶返回(uint64)-1。
   'int64 uvm_ustack_grow(pgtbl_t pgtbl, uint64 old_ustack_npage, uint64 fault_addr);':
@@ -68,7 +68,7 @@ functions:
     pre:
       - 源及目标根各自独占，源布局与 heap_top、ustack_npage、mmap 一致。
     effects:
-      - 复制代码、堆、栈、mmap 页的内容及 R/W/X/U 权限，保留目标特殊映射。
+      - 复制代码、栈及已分配堆页与 mmap 页的内容和 R/W/X/U 权限。尚未访问的保留页在副本中仍按需分配。保留目标特殊映射。
     post:
       - 成功返回0，用户页独立。失败返回-1并撤销所有暂存叶项及临时页表页。
   'void mmap_init(void);':
@@ -99,7 +99,7 @@ functions:
       - 成功返回页对齐的区间起址，无可用空隙返回0，链不变。
   'uint64 uvm_mmap(uint64 begin, uint32 npages, int perm);':
     effects:
-      - 验证长度、权限与地址，begin=0 时首次适配，固定地址禁止重叠。暂存页和节点后再发布区间。
+      - 验证长度、权限与地址，begin=0 时首次适配，固定地址禁止重叠。登记区间及权限，首次合法访问时分配清零页。
     post:
       - 返回起始地址或失败0。相邻且权限相同的节点合并，失败恢复原映射与区间。
   'int uvm_munmap(uint64 begin, uint32 npages);':
