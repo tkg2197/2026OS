@@ -5,7 +5,7 @@ owns:
 - src/kernel/proc/type.h
 - src/kernel/proc/method.h
 state:
-  proc_list: N_PROC（32）个进程槽；UNUSED、EMBRYO、SLEEPING、RUNNABLE、RUNNING、ZOMBIE状态由各自proc.lk保护。
+  proc_list: N_PROC（32）个用户进程槽和一个专用 UART 工作线程槽；UNUSED、EMBRYO、SLEEPING、RUNNABLE、RUNNING、ZOMBIE状态由各自proc.lk保护。
   proc_t: 包含lk、state、pid、parent、exit_code、sleep_space、kstack、pgtbl、trapframe、heap_top、ustack_npage、mmap、context、name。
   cpus: 每hart的cpu_t含当前proc、scheduler上下文、noff中断关闭嵌套数和intena最外层关闭前的使能状态。
   context_t: 按ra、sp、s0至s11顺序存放14个uint64，与swtch的保存恢复布局一致。
@@ -39,7 +39,7 @@ functions:
     effects:
       - 初始化 pid_lock、wait_lock 及所有槽的锁、状态和内核栈地址。
     post:
-      - 所有槽均为 UNUSED，下一 PID 为1，不改变每 hart 的中断记账。
+      - 用户槽均为 UNUSED，UART 工作线程为 RUNNABLE，下一 PID 为1，不改变每 hart 的中断记账。
   pgtbl_t proc_pgtbl_init(uint64 trapframe);:
     pre:
       - trapframe 是调用者持有的页对齐物理页。
@@ -98,7 +98,7 @@ functions:
     pre:
       - 本 hart 已启用内核页表、trap 与本地时钟。
     effects:
-      - 轮询进程表，锁下将 RUNNABLE 置为 RUNNING 并设置 cpu.proc，再切入进程；返回后清除 cpu.proc 并解锁。
+      - 轮询用户槽和工作线程槽，锁下将 RUNNABLE 置为 RUNNING 并设置 cpu.proc，再切入进程；返回后清除 cpu.proc 并解锁。
     post:
       - 持续运行；空闲时等待中断。进程锁随 swtch 交接，同一进程不会同时在两个 hart 运行。
   swtch:
@@ -117,11 +117,11 @@ functions:
       - 恢复到 RUNNING 并释放 p->lk，重新持有条件锁返回，由调用者重新检查条件。
   void proc_wakeup(void *sleep_space);:
     pre:
-      - 调用者持有保护等待条件的锁。
+      - 已发布唤醒条件；等待者在条件锁或自身进程锁下检查条件。
     effects:
       - 逐个获取非当前进程的锁，匹配通道的 SLEEPING 进程改为 RUNNABLE。
     post:
-      - 唤醒全部匹配等待者，调用者保持条件锁；硬中断中可以调用。
+      - 唤醒全部匹配的用户进程等待者；硬中断中可以调用。
   void proc_try_wakeup(proc_t *p);:
     pre:
       - 调用者持有目标进程锁及 wait_lock。
