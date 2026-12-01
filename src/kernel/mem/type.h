@@ -117,6 +117,7 @@ typedef pte_t *pgtbl_t;
 #define PTE_G (1 << 5) // global
 #define PTE_A (1 << 6) // accessed
 #define PTE_D (1 << 7) // dirty
+#define PTE_COW (1 << 9) // Originally writable user leaf; bit 8 is the VM journal marker.
 
 #ifdef VISIONFIVE2
 #define PTE_MACHINE (PTE_A | PTE_D)

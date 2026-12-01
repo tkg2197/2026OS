@@ -173,7 +173,7 @@ static void user_table_changed(pgtbl_t table)
         p->tlb_clean_harts = 0;
 }
 
-static void sync_table(pgtbl_t root)
+void vm_sync_table(pgtbl_t root)
 {
     if (r_satp() == MAKE_SATP(root))
         sfence_vma();
@@ -194,7 +194,7 @@ pte_t *vm_getpte(pgtbl_t root, uint64 va, bool alloc)
     pte_t *entry = walk(root, va, &level, &tx);
     if (entry && level) {
         if (split_leaf(entry, level, va, true)) {
-            sync_table(root);
+            vm_sync_table(root);
             entry = vm_lookup(root, va, &level);
         } else {
             entry = NULL;
@@ -240,7 +240,7 @@ void vm_finish(vm_txn_t *tx, bool commit)
                 run.first[j] &= commit ? ~PTE_STAGED : ~(pte_t)PTE_V;
         }
     }
-    sync_table(tx->root);
+    vm_sync_table(tx->root);
 
     // Children were linked before any entries inside them were journaled.
     // Reverse order therefore releases every child after its last entry.
@@ -332,7 +332,7 @@ static void unmap_range(pgtbl_t root, pgtbl_t table, int level, uint64 va,
     }
     if (!removed)
         return;
-    sync_table(root);
+    vm_sync_table(root);
     for (unsigned i = begin; i <= last; i++) {
         pte_t entry = table[i];
         if (!(entry & PTE_STAGED))

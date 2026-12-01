@@ -28,18 +28,8 @@ void trap_user_handler(void)
     {
         uint64 va = r_stval();
         int access = cause == 12 ? PTE_X : (cause == 13 ? PTE_R : PTE_W);
-        if (va < MMAP_END) {
-            if (uvm_lazy_fault(va, access) < 0)
-                goto fault;
-        } else {
-            if (access == PTE_X)
-                goto fault;
-            int64 pages = uvm_ustack_grow(p->pgtbl, p->ustack_npage, va);
-            if (pages < 0)
-                goto fault;
-            printf("stack: %d -> %d pages\n", (int)p->ustack_npage, (int)pages);
-            p->ustack_npage = pages;
-        }
+        if (uvm_user_fault(va, access) < 0)
+            goto fault;
     }
     else
         goto fault;

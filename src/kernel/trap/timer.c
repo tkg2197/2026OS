@@ -3,6 +3,8 @@
 // Each deadline is accessed only by its own hart with timer interrupts masked.
 static uint64 next_deadline[NCPU];
 static uint64 ticks;
+static spinlock_t sleep_lock;
+static proc_t *sleepers; // Earliest deadline first; FIFO for equal deadlines.
 
 static void set_deadline(uint64 deadline)
 {
@@ -36,6 +38,7 @@ uint64 timer_rearm(void)
 
 void timer_create(void)
 {
+    spinlock_init(&sleep_lock, "timer sleepers");
     __atomic_store_n(&ticks, 0, __ATOMIC_RELAXED);
 }
 
@@ -47,18 +50,32 @@ uint64 timer_get_ticks(void)
 // The timekeeping hart is the only writer after boot.
 void timer_update(uint64 elapsed)
 {
-    __atomic_store_n(&ticks, timer_get_ticks() + elapsed, __ATOMIC_RELAXED);
-    proc_wakeup(&ticks);
+    spinlock_acquire(&sleep_lock);
+    uint64 before = timer_get_ticks();
+    __atomic_store_n(&ticks, before + elapsed, __ATOMIC_RELAXED);
+    // Unsigned distances from the same tick remain ordered across wraparound.
+    while (sleepers && sleepers->wakeup_tick - before <= elapsed) {
+        proc_t *p = sleepers;
+        sleepers = p->wait_next;
+        p->wait_next = NULL;
+        proc_wake_one(p, &sleepers);
+    }
+    spinlock_release(&sleep_lock);
 }
 
 void timer_wait(uint64 ntick)
 {
+    if (!ntick)
+        return;
     proc_t *p = myproc();
-    // The waker takes this same lock when inspecting p->state. A tick
-    // between the predicate check and swtch cannot be missed.
-    spinlock_acquire(&p->lk);
-    uint64 start = timer_get_ticks();
-    while (timer_get_ticks() - start < ntick)
-        proc_sleep_locked(p, &ticks);
-    spinlock_release(&p->lk);
+    spinlock_acquire(&sleep_lock);
+    uint64 now = timer_get_ticks();
+    p->wakeup_tick = now + ntick;
+    proc_t **link = &sleepers;
+    while (*link && (*link)->wakeup_tick - now <= ntick)
+        link = &(*link)->wait_next;
+    p->wait_next = *link;
+    *link = p;
+    proc_sleep(&sleepers, &sleep_lock);
+    spinlock_release(&sleep_lock);
 }

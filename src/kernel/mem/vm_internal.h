@@ -29,3 +29,4 @@ int vm_stage_leaf(vm_txn_t *tx, pte_t *entry, uint64 pa, int perm);
 // Stop at a missing subtree, a large leaf, or the requested 4 KiB PTE.
 pte_t *vm_lookup(pgtbl_t root, uint64 va, int *level);
 void vm_unmap_sparse(pgtbl_t root, uint64 va, uint64 len);
+void vm_sync_table(pgtbl_t root);

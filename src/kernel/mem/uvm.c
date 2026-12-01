@@ -1,5 +1,29 @@
 #include "vm_internal.h"
 
+static int cow_write(pgtbl_t table, pte_t *entry)
+{
+    pte_t old = *entry;
+    if ((old & (PTE_V | PTE_U | PTE_COW)) != (PTE_V | PTE_U | PTE_COW))
+        return -1;
+    uint64 pa = PTE_TO_PA(old);
+    pte_t flags = (PTE_FLAGS(old) & ~PTE_COW) | PTE_W;
+    if (pmem_user_exclusive(pa)) {
+        *entry = PA_TO_PTE(pa) | flags;
+        vm_sync_table(table);
+        return 0;
+    }
+    void *copy = pmem_alloc(false);
+    if (!copy)
+        return -1;
+    memmove(copy, (const void *)pa, PGSIZE);
+    *entry = PA_TO_PTE(copy) | flags;
+    vm_sync_table(table);
+    if (flags & PTE_X)
+        asm volatile("fence.i" ::: "memory");
+    pmem_free(pa, false);
+    return 0;
+}
+
 static uint64 user_pa(pgtbl_t pgtbl, uint64 va, int perm)
 {
     pte_t *pte = vm_getpte(pgtbl, va, false);
@@ -9,6 +33,8 @@ static uint64 user_pa(pgtbl_t pgtbl, uint64 va, int perm)
             return 0;
         pte = vm_getpte(pgtbl, va, false);
     }
+    if (pte && perm == PTE_W && (*pte & PTE_COW) && cow_write(pgtbl, pte) < 0)
+        return 0;
     int required = PTE_V | PTE_U | perm;
     if (!pte || (*pte & required) != required)
         return 0;
@@ -104,7 +130,9 @@ static int stage_range(vm_txn_t *tx, pgtbl_t source, uint64 va, uint64 end,
             if (source) {
                 if ((old & (PTE_V | PTE_U)) != (PTE_V | PTE_U) || PTE_CHECK(old))
                     return -1;
-                perm = old & PTE_PERM;
+                perm = old & (PTE_PERM | PTE_COW);
+                if (perm & PTE_W)
+                    perm = (perm & ~PTE_W) | PTE_COW;
             }
             unsigned slot = VA_TO_VPN(va, 0);
             if (!dst) {
@@ -115,13 +143,17 @@ static int stage_range(vm_txn_t *tx, pgtbl_t source, uint64 va, uint64 end,
             }
             if (dst[slot] & PTE_V)
                 return -1;
-            void *page = pmem_alloc(false);
-            if (!page)
-                return -1;
-            if (source)
-                memmove(page, (const void *)PTE_TO_PA(old), PGSIZE);
-            if (vm_stage_leaf(tx, &dst[slot], (uint64)page, perm) < 0) {
-                pmem_free((uint64)page, false);
+            uint64 pa;
+            if (source) {
+                pa = PTE_TO_PA(old);
+                pmem_share_user(pa);
+            } else {
+                pa = (uint64)pmem_alloc(false);
+                if (!pa)
+                    return -1;
+            }
+            if (vm_stage_leaf(tx, &dst[slot], pa, perm) < 0) {
+                pmem_free(pa, false);
                 return -1;
             }
         }
@@ -349,6 +381,39 @@ int64 uvm_ustack_grow(pgtbl_t pgtbl, uint64 old_pages, uint64 fault_addr)
     return (USER_STACK_TOP - base) / PGSIZE;
 }
 
+int uvm_user_fault(uint64 va, int access)
+{
+    proc_t *p = myproc();
+    pte_t *entry = vm_getpte(p->pgtbl, va, false);
+    if (entry && (*entry & PTE_V))
+        return access == PTE_W ? cow_write(p->pgtbl, entry) : -1;
+    if (va < MMAP_END)
+        return uvm_lazy_fault(va, access);
+    if (access == PTE_X)
+        return -1;
+    int64 pages = uvm_ustack_grow(p->pgtbl, p->ustack_npage, va);
+    if (pages < 0)
+        return -1;
+    printf("stack: %d -> %d pages\n", (int)p->ustack_npage, (int)pages);
+    p->ustack_npage = pages;
+    return 0;
+}
+
+// The source is quiescent in fork and the child is still private. Revoke
+// write permissions only after all fallible child mappings have succeeded.
+static void protect_shared_pages(pgtbl_t table, int level)
+{
+    for (unsigned i = 0; i < PGSIZE / sizeof(pte_t); i++) {
+        pte_t entry = table[i];
+        if (!(entry & PTE_V))
+            continue;
+        if (level && PTE_CHECK(entry))
+            protect_shared_pages((pgtbl_t)PTE_TO_PA(entry), level - 1);
+        else if ((entry & (PTE_W | PTE_U)) == (PTE_W | PTE_U))
+            table[i] = (entry & ~PTE_W) | PTE_COW;
+    }
+}
+
 int uvm_copy_pgtbl(pgtbl_t old, pgtbl_t new, uint64 heap_top,
                    uint64 stack_pages, mmap_region_t *mmap)
 {
@@ -370,6 +435,8 @@ int uvm_copy_pgtbl(pgtbl_t old, pgtbl_t new, uint64 heap_top,
     }
 
     vm_finish(&tx, true);
+    protect_shared_pages(old, 2);
+    vm_sync_table(old);
     return 0;
 
 fail:

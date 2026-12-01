@@ -4,6 +4,42 @@
 
 static sleeplock_t test_lock;
 static uint32 flags;
+static unsigned lock_order;
+
+static void test_cow_pages(void)
+{
+    pgtbl_t parent = pmem_alloc(true), child = pmem_alloc(true);
+    uint64 text = (uint64)pmem_alloc(false), data = (uint64)pmem_alloc(false);
+    uint64 end = USER_HEAP_BASE + PGSIZE;
+    assert(parent && child && text && data, "COW test pages");
+    assert(!vm_mappages(parent, USER_BASE, text, PGSIZE, PTE_R | PTE_X | PTE_U) &&
+           !vm_mappages(parent, USER_HEAP_BASE, data, PGSIZE, PTE_R | PTE_W | PTE_U),
+           "COW test source");
+    // Fail after staging the shared code page. Rollback must drop its reference.
+    assert(!vm_mappages(child, USER_HEAP_BASE, 0, PGSIZE, PTE_R) &&
+           uvm_copy_pgtbl(parent, child, end, 0, NULL) < 0 &&
+           pmem_user_exclusive(text) && (*vm_getpte(parent, USER_HEAP_BASE, false) & PTE_W),
+           "failed fork preserves parent");
+    vm_unmappages(child, USER_HEAP_BASE, PGSIZE, false);
+    assert(!uvm_copy_pgtbl(parent, child, end, 0, NULL), "COW retry");
+    pte_t *src = vm_getpte(parent, USER_HEAP_BASE, false);
+    pte_t *dst = vm_getpte(child, USER_HEAP_BASE, false);
+    assert(PTE_TO_PA(*src) == data && PTE_TO_PA(*dst) == data &&
+           (*src & (PTE_COW | PTE_W)) == PTE_COW &&
+           (*dst & (PTE_COW | PTE_W)) == PTE_COW, "fork shares writable leaf");
+    char byte = 42;
+    assert(PTE_TO_PA(*vm_getpte(child, USER_BASE, false)) == text &&
+           uvm_copyout(child, USER_BASE, (uint64)&byte, 1) < 0, "text stays read-only");
+    assert(!uvm_copyout(child, USER_HEAP_BASE, (uint64)&byte, 1) &&
+           PTE_TO_PA(*dst) != data && *(char *)data == 0 &&
+           *(char *)PTE_TO_PA(*dst) == byte, "kernel copyout splits shared page");
+    uvm_destroy_pgtbl(child);
+    assert(pmem_user_exclusive(text) && pmem_user_exclusive(data) &&
+           !uvm_copyout(parent, USER_HEAP_BASE, (uint64)&byte, 1) &&
+           PTE_TO_PA(*src) == data && (*src & (PTE_COW | PTE_W)) == PTE_W,
+           "last owner restores write permission in place");
+    uvm_destroy_pgtbl(parent);
+}
 
 static void test_table_lifetime(void)
 {
@@ -141,6 +177,7 @@ uint64 lab6_test_probe(void)
     }
     case 6: {
         test_table_lifetime();
+        test_cow_pages();
         test_lazy_permissions();
         test_plic_pages();
         pgtbl_t root = (pgtbl_t)((r_satp() & ((1ull << 44) - 1)) << 12);
@@ -156,6 +193,37 @@ uint64 lab6_test_probe(void)
                     return -1;
         }
         return 0;
+    }
+    case 7: {
+        // Wait until this particular contender is parked before adding another.
+        uint64 start = r_time();
+        do {
+            spinlock_acquire(&test_lock.lock);
+            bool parked = test_lock.tail && test_lock.tail->pid == (int)arg;
+            spinlock_release(&test_lock.lock);
+            if (parked)
+                return 0;
+            proc_yield();
+        } while (r_time() - start < 10 * INTERVAL);
+        return -1;
+    }
+    case 8:
+        assert(sleeplock_holding(&test_lock), "check FIFO under lock");
+        return ++lock_order;
+    case 9: {
+        // With local preemption masked, only a stealing hart can run the child.
+        push_off();
+        int pid = proc_fork();
+        uint64 start = r_time();
+        while (pid > 0 && HART_LIMIT - FIRST_HART > 1 &&
+               !__atomic_load_n(&flags, __ATOMIC_ACQUIRE)) {
+            if (r_time() - start > 10 * INTERVAL) {
+                pid = -1;
+                break;
+            }
+        }
+        pop_off();
+        return pid;
     }
     default:
         return -1;

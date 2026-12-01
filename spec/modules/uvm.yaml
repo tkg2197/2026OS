@@ -3,7 +3,7 @@ owns:
   - src/kernel/mem/uvm.c
   - src/kernel/mem/mmap.c
 state:
-  用户页表: 独占用户数据页及页表页；trampoline物理页和trapframe物理页由其他所有者持有。
+  用户页表: 各进程独占页表页，用户叶项各持有数据页的一个引用。只读页与 COW 页可跨进程共享，trampoline 和 trapframe 由其他所有者持有。
   用户地址布局: 低地址第一页无映射；代码位于USER_BASE；堆为[USER_HEAP_BASE, heap_top)，mmap为[MMAP_BEGIN, MMAP_END)，栈为[USER_STACK_TOP - ustack_npage * PAGE_SIZE, USER_STACK_TOP)。
   mmap节点池: MMAP_REGION_COUNT个可复用节点；节点唯一属于空闲池、某进程链或尚未发布的操作。
 rules:
@@ -26,7 +26,7 @@ functions:
     pre:
       - 内核源缓冲区可读，页表在复制期间保持稳定。
     effects:
-      - 逐页检查 V、U、W，再将内核内容写入用户物理页。
+      - 逐页检查用户写权限。遇到 COW 叶项时先取得私有可写页，再将内核内容写入。
     post:
       - 全部成功或 len=0 返回0；无效范围、分配失败或权限不足返回-1，可保留已写前缀。
   'int uvm_copyin_str(pgtbl_t pgtbl, uint64 dst, uint64 src, uint32 maxlen);':
@@ -59,18 +59,18 @@ functions:
       - 成功返回总页数；范围无效或资源不足返回-1，旧映射与元数据保持原状。
   'void uvm_destroy_pgtbl(pgtbl_t pgtbl);':
     pre:
-      - 页表已脱离 satp，用户页和各级页表页均归该页表独占。
+      - 页表已脱离 satp，用户叶项仍持有各自的物理页引用。
     effects:
-      - 递归释放带 U 的数据页和各级页表页。
+      - 递归释放用户叶项的引用并回收各级页表页。
     post:
       - NULL 无操作。TRAPFRAME 与 TRAMPOLINE 对应物理页仍由各自所有者管理。
   'int uvm_copy_pgtbl(pgtbl_t old, pgtbl_t new, uint64 heap_top, uint64 ustack_npage, mmap_region_t *mmap);':
     pre:
       - 源及目标根各自独占，源布局与 heap_top、ustack_npage、mmap 一致。
     effects:
-      - 复制代码、栈及已分配堆页与 mmap 页的内容和 R/W/X/U 权限。尚未访问的保留页在副本中仍按需分配。保留目标特殊映射。
+      - 共享代码、栈和已驻留的堆及 mmap 页。子映射建立成功后，双方原可写页清除 W 并设置 PTE_COW，真正只读的页保留其权限。保留区的空洞仍按需分配。
     post:
-      - 成功返回0，用户页独立。失败返回-1并撤销所有暂存叶项及临时页表页。
+      - 成功返回 0，父子后续写入相互隔离。失败返回 -1，撤销暂存映射及其引用，保留父页表权限。
   'void mmap_init(void);':
     pre:
       - 启动核在发布共享初始化之前调用一次。

@@ -101,11 +101,20 @@ static void failure_and_reuse(void)
     const unsigned long span = 70ul << 20;
     unsigned long heap = syscall(SYS_brk, 0);
     check(syscall(SYS_brk, heap + span) == heap + span, "large heap");
-    // Force the reserved heap resident so the child really runs out of pages.
+    // A resident heap larger than half of RAM must still be forkable.
     for (unsigned long off = 0; off < span; off += PGSIZE)
         *(volatile char *)(heap + off) = 1;
-    check(syscall(SYS_fork) == -1, "fork OOM");
-    check(syscall(SYS_wait, 0) == -1, "failed fork unpublished");
+    int writer = syscall(SYS_fork);
+    check(writer >= 0, "COW fork under pressure");
+    if (!writer) {
+        for (unsigned long off = 0; off < span; off += PGSIZE)
+            *(volatile char *)(heap + off) = 2;
+        syscall(SYS_exit, 99);
+    }
+    int status;
+    check(syscall(SYS_wait, &status) == writer && status == -1, "private write OOM");
+    for (unsigned long off = 0; off < span; off += PGSIZE)
+        check(*(volatile char *)(heap + off) == 1, "parent after private write OOM");
     check(syscall(SYS_brk, heap) == heap, "release large heap");
 
     int parent = syscall(SYS_fork);

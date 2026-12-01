@@ -2,10 +2,10 @@ module: kernel/sleeplock
 owns:
   - src/kernel/lock/sleeplock.c
 state:
-  sleeplock_t: 含保护锁lock、locked、持有者pid及名称；类型及声明由kernel/lock的头文件提供。
+  sleeplock_t: 内部自旋锁保护 locked、持有者 pid 以及 FIFO 等待队列的头尾指针。
 rules:
   - 获取睡眠锁只能发生于可睡眠进程上下文；竞争者在同一锁对象通道上循环检查条件，不在硬中断中获取。
-  - 修改持有状态与sleep/wakeup均在内部自旋锁保护下协调，唤醒不等于已取得睡眠锁。
+  - 释放者在内部自旋锁下将所有权交给队首，再定向唤醒该进程。
 functions:
   "void sleeplock_init(sleeplock_t *lk, const char *name);":
     effects:
@@ -23,13 +23,13 @@ functions:
     pre:
       - 可睡眠的进程上下文，当前进程未持有该锁。
     effects:
-      - 持内部锁循环检查，已被占用时通过 proc_sleep 在锁对象通道等待。
+      - 持内部锁检查所有权。若被占用，入队一次，在锁对象通道睡眠至获得所有权。
     post:
       - 返回时当前进程独占持有睡眠锁，内部自旋锁已释放。
   "void sleeplock_release(sleeplock_t *lk);":
     pre:
       - 当前进程持有睡眠锁。
     effects:
-      - 在内部锁下清除状态与 PID，并唤醒锁对象通道上的等待者。
+      - 在内部锁下摘下队首并交接所有权。队列为空时清除持有状态和 PID。
     post:
-      - 等待者可以重新竞争，非所有者释放属于内核错误。
+      - 每次最多唤醒一个等待者，新到的竞争者排在已有等待者之后。非所有者释放属于内核错误。
