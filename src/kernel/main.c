@@ -53,8 +53,6 @@ void main(void)
 
     // PLIC开关, 中断入口stvec, 中断使能位
     trap_kernel_inithart();
-    if (hartid == boot_hartid)
-        uart_enable_rx_interrupt();
 
     // 设置本CPU的第一次时钟事件, 并打开S-mode时钟中断
     timer_init();
@@ -62,6 +60,12 @@ void main(void)
     if (hartid == boot_hartid)
         proc_make_first();
 
-    while (1)
+    if (hartid == uart_rx_hart()) {
+        uart_enable_rx_interrupt();
+        for (;;)
+            uart_echo_poll();
+    }
+
+    for (;;)
         asm volatile("wfi");
 }

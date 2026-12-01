@@ -1,5 +1,5 @@
 #pragma once
-#include "../lock/type.h"
+#include "../arch/type.h"
 
 // scause 的最高位区分中断和同步异常。
 #define SCAUSE_INTERRUPT (1ull << 63)
@@ -35,8 +35,3 @@
 #else
 #define INTERVAL 1000000 // 1e6个cycle大约为0.1s
 #endif
-
-typedef struct timer {
-    uint64 ticks;
-    spinlock_t lk;
-} timer_t;

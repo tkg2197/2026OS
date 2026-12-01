@@ -17,7 +17,7 @@ void plic_inithart()
     for (int word = 0; word < 5; word++)
         enable[word] = 0;
 #endif
-    enable[UART_IRQ / 32] = 1u << (UART_IRQ % 32);
+    enable[UART_IRQ / 32] = hartid == uart_rx_hart() ? 1u << (UART_IRQ % 32) : 0;
     // 设置响应阈值
     *(volatile uint32 *)PLIC_SPRIORITY(hartid) = 0;
 }

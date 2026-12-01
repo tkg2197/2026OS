@@ -47,10 +47,10 @@ functions:
   void main(void):
     effects:
     - boot_hartid初始化打印、物理内存、内核页表、全局trap和进程状态，发布initialized，并遍历FIRST_HART至NCPU-1，跳过自身，通过sbi_hart_start以_entry_secondary启动其余有效hart。
-    - 每个hart安装内核页表、本地PLIC与stvec环境；本核trap_kernel_inithart完成后，仅boot_hartid调用一次uart_enable_rx_interrupt，再执行原有timer_init，通过SBI TIME设置本核首次定时事件。
+    - 每个hart安装内核页表、本地PLIC与stvec环境；本核 timer_init 通过 SBI TIME 设置首次定时事件，接收核随后开放 UART RX。
     post:
     - boot_hartid在共享初始化完成前不启动次级hart；每次HSM调用均检查sbi_ret_t.error。
-    - boot_hartid完成本地执行环境后负责proc_make_first及直接进入唯一首用户进程；其他hart等待initialized后完成本地初始化，并停在可处理中断的wfi循环。
+    - boot_hartid完成本地执行环境后负责proc_make_first及直接进入唯一首用户进程；其他hart等待initialized后完成本地初始化，由一个辅助 hart 在主循环处理串口回显，其余辅助 hart 等待中断。
     - UART RX开放前，本核PLIC、stvec和SEIE已准备完成；不在RX路径准备前开放串口接收中断。
     - 每个有效hart恰好输出一次带OpenSBI的启动提示；共享初始化和首进程创建仅由boot_hartid执行。
     - 主流程不返回。

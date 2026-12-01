@@ -113,13 +113,9 @@ void external_interrupt_handler()
 // 时钟中断处理 (当前内核的时钟源由OpenSBI设置)
 void timer_interrupt_handler()
 {
-    // 设置下一次时钟事件
-    // 如果不设置, stimecmp会一直是一个过期的值, CPU处理完这次中断后会立刻再次响应同一个中断
-
-    if (sbi_set_timer(r_time() + INTERVAL).error != SBI_SUCCESS)
-        panic("sbi_set_timer");
-
-    // 只由启动核更新共享时钟。
+    uint64 elapsed = timer_rearm();
+    if (!elapsed)
+        return;
     if (r_tp() == boot_hartid)
-        timer_update();
+        timer_update(elapsed);
 }

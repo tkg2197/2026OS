@@ -45,6 +45,19 @@ bool spinlock_holding(spinlock_t *lk)
            __atomic_load_n(&lk->owner, __ATOMIC_RELAXED) == r_tp();
 }
 
+// A failed attempt restores the caller's interrupt state immediately.
+bool spinlock_try_acquire(spinlock_t *lk)
+{
+    push_off();
+    if (__atomic_load_n(&lk->locked, __ATOMIC_RELAXED) ||
+        __atomic_exchange_n(&lk->locked, 1, __ATOMIC_ACQUIRE)) {
+        pop_off();
+        return false;
+    }
+    __atomic_store_n(&lk->owner, r_tp(), __ATOMIC_RELAXED);
+    return true;
+}
+
 // 获取自选锁
 void spinlock_acquire(spinlock_t *lk)
 {
