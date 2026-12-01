@@ -27,8 +27,9 @@ static void flush(struct printbuf *out)
         spinlock_acquire(&print_lk);
         out->locked = true;
     }
-    for (unsigned int i = 0; i < out->len; i++)
-        uart_putc_raw(out->data[i]);
+    unsigned int pos = 0;
+    while (pos < out->len)
+        pos += uart_try_write(out->data + pos, out->len - pos);
     out->len = 0;
 }
 
