@@ -45,15 +45,10 @@ void trap_user_return(void)
 {
     intr_off();
     proc_t *p = myproc();
-    trapframe_t *tf = p->tf;
-    tf->user_to_kern_satp = r_satp();
-    tf->user_to_kern_sp = p->kstack + PGSIZE;
-    tf->user_to_kern_trapvector = (uint64)trap_user_handler;
-    tf->user_to_kern_hartid = r_tp();
 
     w_stvec(TRAMPOLINE + ((uint64)user_vector - (uint64)trampoline));
     w_sstatus((r_sstatus() & ~SSTATUS_SPP) | SSTATUS_SPIE);
-    w_sepc(tf->user_to_kern_epc);
+    w_sepc(p->tf->user_to_kern_epc);
     void (*enter)(uint64, uint64) = (void *)(TRAMPOLINE +
         ((uint64)user_return - (uint64)trampoline));
     enter(TRAPFRAME, p->user_satp);

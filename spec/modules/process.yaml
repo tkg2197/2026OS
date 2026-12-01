@@ -44,7 +44,7 @@ functions:
     pre:
       - 启动核已启用内核页表，完成本地 trap 初始化。
     effects:
-      - 构造 PID 1 的代码页、栈页、特殊映射与上下文，最后发布 cpu.proc，执行 swtch。
+      - 构造 PID 1 的代码页、栈页、特殊映射与上下文，在 trapframe 中保存内核 satp、内核栈顶、trap_user_handler 和启动 hart ID 后发布 cpu.proc，执行 swtch。
     post:
       - 以 USER_BASE 和 USER_STACK_TOP 进入用户态，不返回；构造失败先清理再报告启动错误。
   void swtch(context_t *old, context_t *new):

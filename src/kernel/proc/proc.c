@@ -65,6 +65,10 @@ void proc_make_first(void)
     p->ctx.sp = p->kstack + PGSIZE;
     intr_off();
     cpu_t *cpu = mycpu();
+    p->tf->user_to_kern_satp = r_satp();
+    p->tf->user_to_kern_sp = p->kstack + PGSIZE;
+    p->tf->user_to_kern_trapvector = (uint64)trap_user_handler;
+    p->tf->user_to_kern_hartid = r_tp();
     p->user_satp = MAKE_SATP(p->pgtbl);
     if (cpu->max_asid) {
         p->user_satp |= USER_ASID << SATP_ASID_SHIFT;
