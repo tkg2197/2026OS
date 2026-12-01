@@ -33,37 +33,27 @@ static uint64 page_address(buddy_region_t *r, uint32 index) {
     return r->begin + (uint64)index * PGSIZE;
 }
 
-//以下链表辅助函数调用要求持有区域锁 
-// 把空闲块加到空闲链表的开头，每个块的开头空闲页用来存放下个空闲块的地址
+// 调用时持有区域锁。
 static void list_push(buddy_region_t *r, uint32 index, unsigned order) {
-    page_node_t *node = (page_node_t *)page_address(r, index); // node指针指向物理页，这个地址后面的数据将会按照page_node_t的结构来读取
-    node->next = r->free[order]; // 这个空闲物理页开头用来存放下个空闲物理页的地址
+    page_node_t *node = (page_node_t *)page_address(r, index);
+    node->prev = NULL;
+    node->next = r->free[order];
+    if (node->next != NULL)
+        node->next->prev = node;
     r->free[order] = node;
     r->state[index] = (int16)order;
 }
 
-// 从空闲链表的头部取出一个空闲块
-static uint32 list_pop(buddy_region_t *r, unsigned order) {
-    page_node_t *node = r->free[order];
-    uint32 index = page_index(r, (uint64)node);
-    r->free[order] = node->next;
-    r->state[index] = STATE_UNUSED;
-    return index;
-}
-
-// 从空闲链表中移除以指定页号开头的空闲块
-static void list_remove(buddy_region_t *r, uint32 index, unsigned order){
-    page_node_t *target = (page_node_t *)page_address(r, index);
-    page_node_t **link = &r->free[order];
-    while (*link != NULL && *link != target) {
-        link = &(*link)->next;
+static void list_remove(buddy_region_t *r, uint32 index, unsigned order) {
+    page_node_t *node = (page_node_t *)page_address(r, index);
+    if (node->prev != NULL)
+        node->prev->next = node->next;
+    else {
+        assert(r->free[order] == node, "buddy: state/list mismatch");
+        r->free[order] = node->next;
     }
-    if (*link == NULL) {
-        spinlock_release(&r->lk);
-        panic("buddy: state/list mismatch");
-        return;
-    }
-    *link = target->next;// *Link中储存的要移除的物理页的地址，target->next储存的下一个空闲块开头物理页的地址，用下一个地址覆盖现在的地址，这样上一个空闲块就会指向它，同时它还是指向它的下一个空闲块，就做到了删除的效果
+    if (node->next != NULL)
+        node->next->prev = node->prev;
     r->state[index] = STATE_UNUSED;
 }
 
@@ -105,6 +95,16 @@ void pmem_init(void) {
     region_init(&user_region, split, end, page_state + KERN_PAGES, "user_buddy");
 }
 
+// 块按页对齐，长度总是 64 字节的整数倍。
+static void page_zero(uint64 *block, unsigned order) {
+    uint64 words = ((uint64)PGSIZE << order) / sizeof(*block);
+    for (uint64 *p = block; p != block + words; p += 8) {
+#pragma GCC unroll 8
+        for (unsigned i = 0; i < 8; i++)
+            p[i] = 0;
+    }
+}
+
 // 找到一个比order大的最小的块，然后不断对半切分这个块，把右边的块重新加入空闲链表，直到剩余块的阶数正好是order
 void *pmem_try_alloc_order(unsigned order, bool in_kernel) {
     assert(order <= BUDDY_MAX_ORDER, "buddy alloc: bad order");
@@ -117,16 +117,19 @@ void *pmem_try_alloc_order(unsigned order, bool in_kernel) {
         spinlock_release(&r->lk);
         return NULL;
     }
-    uint32 index = list_pop(r, found);
+    uint32 index = page_index(r, (uint64)r->free[found]);
+    list_remove(r, index, found);
     while (found > order) {
         found--;
         list_push(r, index + (1u << found), found);
     }
     r->state[index] = (int16)STATE_ALLOC(order);
-    r->allocable -= 1u <<order;
+    r->allocable -= 1u << order;
     spinlock_release(&r->lk);
+
+    // 块已由调用者独占，清零无需持有区域锁。
     void *block = (void *)page_address(r, index);
-    memset(block, 0, (uint64)PGSIZE << order);
+    page_zero(block, order);
     return block;
 }
 

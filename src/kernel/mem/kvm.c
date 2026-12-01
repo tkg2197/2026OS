@@ -131,6 +131,7 @@ void vm_mappages_huge(pgtbl_t pgtbl, uint64 va, uint64 pa, uint64 len, int perm)
 
 // 解除映射。特别注意，这里解除的映射可能是一个大页的一部分，只要len是4kb对齐的就是合法的
 void vm_unmappages(pgtbl_t pgtbl, uint64 va, uint64 len, bool freeit) {
+    uint64 start = va;
     uint64 end = va + vm_round_len(va, len);
     while (va < end) {
         int level;
@@ -142,12 +143,20 @@ void vm_unmappages(pgtbl_t pgtbl, uint64 va, uint64 len, bool freeit) {
             vm_split(pte, level); // 把大页拆分，以更细的粒度来解除映射
             continue;
         }
-        uint64 pa = PTE_TO_PA(*pte);
-        *pte = 0; // 清空pte
-        vm_sync();
-        if (freeit)
-            pmem_free(pa, false);
+        // V 清零即解除映射。待回收页的物理地址暂存在无效 PTE 中。
+        *pte = freeit ? (*pte & ~PTE_V) : 0;
         va += size;
+    }
+    vm_sync();
+
+    // 调用者独占待修改页表。本核旧翻译失效后才归还物理页。
+    if (freeit) {
+        for (va = start; va < end; va += PGSIZE) {
+            pte_t *pte = vm_getpte(pgtbl, va, false);
+            uint64 pa = PTE_TO_PA(*pte);
+            *pte = 0;
+            pmem_free(pa, false);
+        }
     }
 }
 
@@ -159,7 +168,7 @@ void kvm_init(void) {
     extern char trampoline[];
     kernel_pgtbl = (pgtbl_t)pmem_alloc(true); // 根页表
     vm_mappages(kernel_pgtbl, UART_BASE, UART_BASE, PGSIZE, PTE_R | PTE_W);
-    vm_mappages(kernel_pgtbl, PLIC_BASE, PLIC_BASE, PLIC_SIZE, PTE_R | PTE_W);
+    vm_mappages_huge(kernel_pgtbl, PLIC_BASE, PLIC_BASE, PLIC_SIZE, PTE_R | PTE_W);
     vm_mappages_huge(kernel_pgtbl, KERNEL_BASE, KERNEL_BASE, data - KERNEL_BASE, PTE_R | PTE_X);
     vm_mappages_huge(kernel_pgtbl, data, data, begin - data, PTE_R | PTE_W);
     vm_mappages_huge(kernel_pgtbl, begin, begin, end - begin, PTE_R | PTE_W); // 可分配内存，分为内核空间和用户空间

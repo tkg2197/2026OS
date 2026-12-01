@@ -3,33 +3,45 @@
 #define HEAP_CLASS_COUNT 8
 #define HEAP_DEFAULT_ALIGN 16
 
-static const uint32 heap_sizes[HEAP_CLASS_COUNT] = { // 一页中最多有128块
-    32, 64, 128, 256, 512, 1024, 2048, 4096
-};
+typedef struct heap_class heap_class_t;
 
 typedef struct heap_page {
-    uint64 pa; // 本页起始地址
-    uint32 class_index; // 属于什么大小，32为0， 4096为7
-    uint32 free_count; // 还有多少空闲块
-    uint64 used[2]; //每个used有64位，每位1代表该块正在使用，0代表空闲
+    uint64 pa;
+    heap_class_t *owner; // 原子读写，NULL 表示此页已归还 Buddy
+    uint32 free_count;
+    uint64 used[2];      // 每位对应一个对象，1 表示不可分配
     struct heap_page *prev;
     struct heap_page *next;
-    bool active; // 是否由堆管理
 } heap_page_t;
 
-static heap_page_t heap_pages[KERN_PAGES];
-static heap_page_t *partial[HEAP_CLASS_COUNT]; // 每个档位大小的空闲链表的第一块
-static spinlock_t heap_lock;
+typedef struct heap_stats {
+    uint32 pages;
+    uint32 live;
+} heap_stats_t;
 
-// 返回满足需要的最小分割的堆
-static int heap_class_index(uint64 size, uint64 align) {
+struct heap_class {
+    uint32 size;
+    spinlock_t lock;
+    heap_page_t *partial; // 有活对象且仍有空位的页
+    heap_page_t *spare;   // 最多保留一张全空页
+    heap_stats_t stats;
+};
+
+static heap_class_t classes[HEAP_CLASS_COUNT] = {
+    {.size = 32},  {.size = 64},   {.size = 128},  {.size = 256},
+    {.size = 512}, {.size = 1024}, {.size = 2048}, {.size = 4096}
+};
+static heap_page_t heap_pages[KERN_PAGES];
+
+// 返回同时满足大小和对齐要求的最小档位。
+static heap_class_t *heap_class_for(uint64 size, uint64 align) {
     if (size == 0 || align == 0 || (align & (align - 1)) != 0)
-        return -1;
+        return NULL;
     uint64 need = size > align ? size : align;
-    for (int c = 0; c < HEAP_CLASS_COUNT; c++)
-        if (heap_sizes[c] >= need)
-            return c;
-    return -1;
+    for (int i = 0; i < HEAP_CLASS_COUNT; i++)
+        if (classes[i].size >= need)
+            return &classes[i];
+    return NULL;
 }
 
 static int heap_page_index(uint64 pa) {
@@ -40,188 +52,172 @@ static int heap_page_index(uint64 pa) {
     return (int)((pa - begin) / PGSIZE);
 }
 
-// 把新的堆页插入空闲链表的第一项
-static void partial_add(heap_page_t *p) {
-    uint32 c = p->class_index;
+// 把堆页插入该档位的空闲链表。
+static void partial_add(heap_class_t *c, heap_page_t *p) {
     p->prev = NULL;
-    p->next = partial[c];
-    if (partial[c] != NULL)
-        partial[c]->prev = p;
-    partial[c] = p;
+    p->next = c->partial;
+    if (p->next != NULL)
+        p->next->prev = p;
+    c->partial = p;
 }
 
-// 从空闲链表中移除一项
-static void partial_remove(heap_page_t *p) {
-    uint32 c = p->class_index;
+// 从空闲链表中移除一页。
+static void partial_remove(heap_class_t *c, heap_page_t *p) {
     if (p->prev != NULL)
         p->prev->next = p->next;
     else
-        partial[c] = p->next;
+        c->partial = p->next;
     if (p->next != NULL)
         p->next->prev = p->prev;
     p->prev = NULL;
     p->next = NULL;
 }
 
-// 新申请一页，按照c档切成堆，并加入空闲链表
-static heap_page_t *heap_grow_locked(uint32 c) {
-    void *page = pmem_try_alloc(true);
-    if (page == NULL)
+static heap_page_t *heap_grow_locked(heap_class_t *c) {
+    uint64 pa = (uint64)pmem_try_alloc(true);
+    if (pa == 0)
         return NULL;
-    int index = heap_page_index((uint64)page);
-    if (index < 0) {
-        spinlock_release(&heap_lock);
-        panic("heap: buddy returned an invalid page");
-        return NULL;
-    }
+    int index = heap_page_index(pa);
+    assert(index >= 0, "heap: buddy returned an invalid page");
     heap_page_t *p = &heap_pages[index];
-    if (p->active) {
-        spinlock_release(&heap_lock);
-        panic("heap: buddy returned an active page");
-        return NULL;
-    }
-    p->pa = (uint64)page;
-    p->class_index = c;
-    p->free_count = PGSIZE / heap_sizes[c];
-    p->used[0] = 0;
-    p->used[1] = 0;
-    p->active = true;
-    partial_add(p);
+    assert(__atomic_load_n(&p->owner, __ATOMIC_ACQUIRE) == NULL,
+           "heap: buddy returned an active page");
+
+    uint32 count = PGSIZE / c->size;
+    p->pa = pa;
+    p->free_count = count;
+    // 将没有对应对象的高位置 1，取反后只会看到可用空位。
+    p->used[0] = count < 64 ? (~0ull << count) : 0;
+    p->used[1] = count == 128 ? 0 : ~0ull;
+    __atomic_store_n(&p->owner, c, __ATOMIC_RELEASE);
+    c->stats.pages++;
     return p;
 }
 
-// 从这一页中取出一小块
-static void *heap_take_locked(heap_page_t *p) {
-    uint32 size = heap_sizes[p->class_index];
-    uint32 count = PGSIZE / size;
-    for (uint32 i = 0; i < count; i++) {
-        uint32 word = i / 64;
-        uint64 bit = (uint64)1 << (i % 64);
-        if ((p->used[word] & bit) == 0) { // 如果这一小块没有被使用
-            p->used[word] |= bit; // 将它启用
-            p->free_count--;
-            if (p->free_count == 0) // 用完了就移出空闲链表
-                partial_remove(p);
-            return (void *)(p->pa + (uint64)i * size); // 返回这一小块的地址
-        }
-    }
-    spinlock_release(&heap_lock);
-    panic("heap: free count disagrees with bitmap");
-    return NULL;
-}
-
-//初始化堆只由cpu0执行一次
+// 由启动核调用一次。各档的链表、缓存和计数初值均为零。
 void kheap_init(void) {
-    spinlock_init(&heap_lock, "heap");
-    memset(heap_pages, 0, sizeof(heap_pages));
-    memset(partial, 0, sizeof(partial));
+    for (int i = 0; i < HEAP_CLASS_COUNT; i++)
+        spinlock_init(&classes[i].lock, "heap");
 }
 
-// 申请一小块
 void *kmalloc(uint64 size)
 {
     return kmalloc_aligned(size, HEAP_DEFAULT_ALIGN);
 }
 
+// RV64IMAC 没有 ctz 指令。每次排除一半候选位，六步定位最低的 1。
+static unsigned first_set_bit(uint64 bits)
+{
+    unsigned bit = 0;
+    for (unsigned step = 32; step > 0; step >>= 1) {
+        if ((bits & ((1ull << step) - 1)) == 0) {
+            bits >>= step;
+            bit += step;
+        }
+    }
+    return bit;
+}
+
 void *kmalloc_aligned(uint64 size, uint64 align)
 {
-    int c = heap_class_index(size, align);
-    if (c < 0)
+    heap_class_t *c = heap_class_for(size, align);
+    if (c == NULL)
         return NULL;
 
-    spinlock_acquire(&heap_lock);
-    heap_page_t *p = partial[c];
-    if (p == NULL)
-        p = heap_grow_locked((uint32)c);
+    spinlock_acquire(&c->lock);
+    heap_page_t *p = c->partial;
     if (p == NULL) {
-        spinlock_release(&heap_lock);
-        return NULL;
+        p = c->spare;
+        if (p != NULL)
+            c->spare = NULL;
+        else
+            p = heap_grow_locked(c);
+        if (p == NULL) {
+            spinlock_release(&c->lock);
+            return NULL;
+        }
+        partial_add(c, p);
     }
 
-    void *result = heap_take_locked(p);
-    spinlock_release(&heap_lock);
+    unsigned word = p->used[0] == ~0ull ? 1 : 0;
+    uint64 available = ~p->used[word];
+    assert(available != 0, "heap: free count disagrees with bitmap");
+    unsigned bit = first_set_bit(available);
+    p->used[word] |= 1ull << bit;
+    p->free_count--;
+    c->stats.live++;
+    if (p->free_count == 0)
+        partial_remove(c, p);
+    void *result = (void *)(p->pa + (word * 64 + bit) * c->size);
+    spinlock_release(&c->lock);
     return result;
 }
 
-// 释放一小块
-// 完全空闲的页立即归还buddy
 void kfree(void *ptr) {
     if (ptr == NULL)
         return;
     uint64 address = (uint64)ptr;
     uint64 pa = address & ~((uint64)PGSIZE - 1);
     int index = heap_page_index(pa);
-    if (index < 0) {
-        panic("heap free: address outside kernel page pool");
-        return;
-    }
-    spinlock_acquire(&heap_lock);
+    assert(index >= 0, "heap free: address outside kernel page pool");
+
+    // 先找到归属档，再持锁复核。归还 Buddy 的页可能被另一档重新申请。
     heap_page_t *p = &heap_pages[index];
-    if (!p->active) {
-        spinlock_release(&heap_lock);
-        panic("heap free: page does not belong to heap");
-        return;
-    }
-    uint32 size = heap_sizes[p->class_index];
-    uint64 offset = address - p->pa;
-    if (offset >= PGSIZE || offset % size != 0) {
-        spinlock_release(&heap_lock);
-        panic("heap free: address is not a block start");
-        return;
-    }
-    uint32 block = (uint32)(offset / size);
-    uint32 word = block / 64;
-    uint64 bit = (uint64)1 << (block % 64);
-    if ((p->used[word] & bit) == 0) {
-        spinlock_release(&heap_lock);
-        panic("heap free: block already free");
-        return;
-    }
-    bool was_full = p->free_count == 0;
-    p->used[word] &= ~bit;
+    heap_class_t *c = __atomic_load_n(&p->owner, __ATOMIC_ACQUIRE);
+    assert(c != NULL, "heap free: page does not belong to heap");
+    spinlock_acquire(&c->lock);
+    assert(__atomic_load_n(&p->owner, __ATOMIC_ACQUIRE) == c,
+           "heap free: page does not belong to heap");
+
+    uint64 offset = address - pa;
+    assert(offset % c->size == 0, "heap free: address is not a block start");
+    uint32 block = offset / c->size;
+    uint64 bit = 1ull << (block % 64);
+    assert((p->used[block / 64] & bit) != 0, "heap free: block already free");
+    p->used[block / 64] &= ~bit;
+    if (p->free_count == 0)
+        partial_add(c, p);
     p->free_count++;
-    if (p->free_count == PGSIZE / size) {
-        if (!was_full)
-            partial_remove(p);
-        memset(p, 0, sizeof(*p));
-        pmem_free(pa, true);
+    c->stats.live--;
+
+    if (p->free_count == PGSIZE / c->size) {
+        partial_remove(c, p);
+        if (c->spare == NULL) {
+            c->spare = p;
+        } else {
+            __atomic_store_n(&p->owner, NULL, __ATOMIC_RELEASE);
+            c->stats.pages--;
+            pmem_free(pa, true);
+        }
     }
-    else if (was_full) {
-        partial_add(p);
+    spinlock_release(&c->lock);
+}
+
+// 统计时按固定顺序持锁，取得同一时刻的计数，并在打印前释放所有锁。
+static uint32 heap_snapshot(heap_stats_t *stats) {
+    uint32 total = 0;
+    for (int i = 0; i < HEAP_CLASS_COUNT; i++)
+        spinlock_acquire(&classes[i].lock);
+    for (int i = 0; i < HEAP_CLASS_COUNT; i++) {
+        total += classes[i].stats.pages;
+        if (stats != NULL)
+            stats[i] = classes[i].stats;
+        spinlock_release(&classes[i].lock);
     }
-    spinlock_release(&heap_lock);
+    return total;
 }
 
 uint32 kheap_pages(void) {
-    spinlock_acquire(&heap_lock);
-    uint32 count = 0;
-    for (uint32 i = 0; i < KERN_PAGES; i++)
-        if (heap_pages[i].active)
-            count++;
-    spinlock_release(&heap_lock);
-    return count;
+    return heap_snapshot(NULL);
 }
 
 void kheap_print(void)
 {
-    spinlock_acquire(&heap_lock);
-    uint32 pages[HEAP_CLASS_COUNT] = {0};
-    uint32 live[HEAP_CLASS_COUNT] = {0};
-    uint32 total = 0;
-    for (uint32 i = 0; i < KERN_PAGES; i++) {
-        heap_page_t *p = &heap_pages[i];
-        if (!p->active)
-            continue;
-        uint32 c = p->class_index;
-        pages[c]++;
-        live[c] += PGSIZE / heap_sizes[c] - p->free_count;
-        total++;
-    }
-
+    heap_stats_t stats[HEAP_CLASS_COUNT];
+    uint32 total = heap_snapshot(stats);
     printf("heap: %d pages\n", (int)total);
     printf("block bytes | pages | live blocks\n");
-    for (int c = 0; c < HEAP_CLASS_COUNT; c++)
-        printf("%d | %d | %d\n", (int)heap_sizes[c],
-               (int)pages[c], (int)live[c]);
-    spinlock_release(&heap_lock);
+    for (int i = 0; i < HEAP_CLASS_COUNT; i++)
+        printf("%d | %d | %d\n", (int)classes[i].size,
+               (int)stats[i].pages, (int)stats[i].live);
 }

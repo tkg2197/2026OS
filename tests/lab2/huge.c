@@ -38,7 +38,7 @@ static void expect_mapping(pgtbl_t root, uint64 va,
     uint64 size = 1ull << (12 + 9 * level);
     assert(PTE_TO_PA(*pte) + (va & (size - 1)) == pa,
            "huge test: wrong address translation");
-    assert((*pte & (PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)) ==
+    assert((*pte & (PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D)) ==
            (PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
            "huge test: wrong leaf flags");
 }
@@ -195,10 +195,17 @@ static void test_remap_and_4k_free(void)
 
     /* freeit=true 沿用旧契约：只有独占的用户order0物理页。 */
     uint32 user_before = pmem_freepages(false);
-    uint64 user_page = (uint64)pmem_alloc(false);
+    const unsigned pages = 1025; // 跨越三个末级页表，最后一页只指定一个字节。
     root = new_root();
-    vm_mappages(root, TEST_VA, user_page, PGSIZE, TEST_RW);
-    vm_unmappages(root, TEST_VA, PGSIZE, true);
+    for (unsigned i = 0; i < pages; i++) {
+        uint64 user_page = (uint64)pmem_alloc(false);
+        vm_mappages(root, TEST_VA + i * PGSIZE, user_page, PGSIZE, TEST_RW);
+    }
+    assert(pmem_freepages(false) == user_before - pages, "huge test: missing user pages");
+    vm_unmappages(root, TEST_VA, (pages - 1) * PGSIZE + 1, true);
+    for (unsigned i = 0; i < pages; i++)
+        assert(*vm_getpte(root, TEST_VA + i * PGSIZE, false) == 0,
+               "huge test: batch unmap left a stale PTE");
     assert(pmem_freepages(false) == user_before,
            "huge test: 4KiB freeit failed");
     vm_freewalk(root);
@@ -212,7 +219,7 @@ static void map_kernel_identity(pgtbl_t root)
     uint64 begin = (uint64)ALLOC_BEGIN;
     uint64 end = (uint64)ALLOC_END;
     vm_mappages(root, UART_BASE, UART_BASE, PGSIZE, TEST_RW);
-    vm_mappages(root, PLIC_BASE, PLIC_BASE, PLIC_SIZE, TEST_RW);
+    vm_mappages_huge(root, PLIC_BASE, PLIC_BASE, PLIC_SIZE, TEST_RW);
     vm_mappages_huge(root, KERNEL_BASE, KERNEL_BASE,
                      data - KERNEL_BASE, PTE_R | PTE_X);
     vm_mappages_huge(root, data, data, begin - data, TEST_RW);
@@ -250,8 +257,10 @@ static void test_hardware_alias(void)
     int level = -1;
     assert(vm_lookup(old_root, UART_BASE, &level) != NULL && level == 0,
            "huge test: UART must remain 4KiB");
-    assert(vm_lookup(old_root, PLIC_BASE, &level) != NULL && level == 0,
-           "huge test: PLIC must remain 4KiB");
+    expect_unmapped(old_root, PLIC_BASE - PGSIZE);
+    for (uint64 pa = PLIC_BASE; pa < PLIC_BASE + PLIC_SIZE; pa += TEST_2M)
+        expect_mapping(old_root, pa, pa, 1);
+    expect_mapping(old_root, PLIC_BASE + PLIC_SIZE - 1, PLIC_BASE + PLIC_SIZE - 1, 1);
     uint64 ram = ((uint64)ALLOC_BEGIN + TEST_2M - 1) & ~(TEST_2M - 1);
     assert(vm_lookup(old_root, ram, &level) != NULL && level == 1,
            "huge test: kernel RAM not using 2MiB mapping");
@@ -332,8 +341,8 @@ static void test_heap_smoke(void)
         assert(page[i] == 0xc5, "huge test: heap page overwritten");
     kfree(small);
     kfree(page);
-    assert(kheap_pages() == 0, "huge test: heap pages not reclaimed");
-    expect_kernel_restored(before);
+    assert(kheap_pages() == 2 && pmem_freepages(true) == before - 2,
+           "huge test: expected one cached page per used class");
     printf("heap compatibility smoke test passed\n");
 }
 
