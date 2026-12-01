@@ -24,13 +24,22 @@ void trap_user_handler(void)
     }
     else if (cause == SCAUSE_S_EXTERNAL)
         external_interrupt_handler();
-    else if (cause == 13 || cause == 15)
+    else if (cause == 12 || cause == 13 || cause == 15)
     {
-        int64 pages = uvm_ustack_grow(p->pgtbl, p->ustack_npage, r_stval());
-        if (pages < 0)
-            goto fault;
-        printf("stack: %d -> %d pages\n", (int)p->ustack_npage, (int)pages);
-        p->ustack_npage = pages;
+        uint64 va = r_stval();
+        int access = cause == 12 ? PTE_X : (cause == 13 ? PTE_R : PTE_W);
+        if (va < MMAP_END) {
+            if (uvm_lazy_fault(va, access) < 0)
+                goto fault;
+        } else {
+            if (access == PTE_X)
+                goto fault;
+            int64 pages = uvm_ustack_grow(p->pgtbl, p->ustack_npage, va);
+            if (pages < 0)
+                goto fault;
+            printf("stack: %d -> %d pages\n", (int)p->ustack_npage, (int)pages);
+            p->ustack_npage = pages;
+        }
     }
     else
         goto fault;

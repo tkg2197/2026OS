@@ -5,6 +5,74 @@
 static sleeplock_t test_lock;
 static uint32 flags;
 
+static void test_table_lifetime(void)
+{
+    const uint64 middle = 1ul << VA_SHIFT(1);
+    const uint64 boundary = 1ul << VA_SHIFT(2);
+    const uint64 begin = boundary - 10 * middle;
+    pgtbl_t root = pmem_alloc(true);
+    assert(root && !vm_mappages(root, boundary, 0, PGSIZE, PTE_R), "seed mapping");
+    pte_t saved = *vm_getpte(root, boundary, false);
+
+    // Cross ten leaf tables (and spill the journal) before the collision.
+    assert(vm_mappages(root, begin, 0, boundary - begin + PGSIZE, PTE_R) < 0,
+           "transaction collision");
+    assert(!root[0] && *vm_getpte(root, boundary, false) == saved, "rollback isolation");
+    assert(!vm_mappages(root, begin, 0, boundary - begin, PTE_R), "retry map");
+    vm_unmappages(root, begin, boundary - begin - PGSIZE, false);
+    pgtbl_t mid = (pgtbl_t)PTE_TO_PA(root[0]);
+    assert(!mid[VA_TO_VPN(begin, 1)] && mid[511] &&
+           vm_getpte(root, boundary - PGSIZE, false), "prune empty siblings");
+    vm_unmappages(root, boundary - PGSIZE, PGSIZE, false);
+    assert(!root[0] && *vm_getpte(root, boundary, false) == saved, "last leaf prunes ancestors");
+
+    // Leave enough memory to link just the first of two missing levels.
+    page_node_t *held = NULL, *page;
+    while ((page = pmem_alloc(true))) {
+        page->next = held;
+        held = page;
+    }
+    assert(held != NULL, "kernel pool");
+    page = held;
+    held = page->next;
+    pmem_free((uint64)page, true);
+    assert(vm_mappages(root, 0, 0, PGSIZE, PTE_R) < 0 && !root[0], "intermediate OOM");
+    // A writable 4 KiB slot inside a 1 GiB leaf needs two new tables.
+    pte_t huge = PTE_V | PTE_R | PTE_MACHINE;
+    root[0] = huge;
+    assert(!vm_getpte(root, 0, true) && root[0] == huge, "split OOM preserves huge leaf");
+    root[0] = 0;
+    page = pmem_alloc(true);
+    assert(page && !pmem_alloc(true), "intermediate page returned");
+    pmem_free((uint64)page, true);
+    while (held) {
+        page = held;
+        held = held->next;
+        pmem_free((uint64)page, true);
+    }
+    vm_freewalk(root);
+}
+
+static void test_lazy_permissions(void)
+{
+    proc_t *p = myproc();
+    uint64 base = ALIGN_UP(MMAP_BEGIN, 1ul << VA_SHIFT(1));
+    assert(uvm_mmap(base, 3, PTE_R) == base, "reserve read-only range");
+    char byte = 'x';
+    assert(!vm_getpte(p->pgtbl, base, false), "reservation needs no leaf table");
+    assert(uvm_copyout(p->pgtbl, base, (uint64)&byte, 1) < 0 &&
+           uvm_lazy_fault(base, PTE_X) < 0, "deny write and execute");
+    assert(!vm_getpte(p->pgtbl, base, false), "denied access allocated a table");
+    assert(!uvm_copyin(p->pgtbl, (uint64)&byte, base, 1) && !byte, "kernel first read");
+    byte = 'x';
+    assert(!uvm_copyin_str(p->pgtbl, (uint64)&byte, base + 2 * PGSIZE, 1) && !byte,
+           "kernel first string read");
+    assert(uvm_munmap(base + PGSIZE, 1) == 0 &&
+           uvm_copyin(p->pgtbl, (uint64)&byte, base + PGSIZE, 1) < 0, "unmapped hole");
+    assert(!uvm_munmap(base, 1) && !uvm_munmap(base + 2 * PGSIZE, 1) &&
+           !vm_getpte(p->pgtbl, base, false), "release last read-only page");
+}
+
 // Check the boot mapping, then split a copy without touching live device mappings.
 static void test_plic_pages(void)
 {
@@ -72,6 +140,8 @@ uint64 lab6_test_probe(void)
         return 0;
     }
     case 6: {
+        test_table_lifetime();
+        test_lazy_permissions();
         test_plic_pages();
         pgtbl_t root = (pgtbl_t)((r_satp() & ((1ull << 44) - 1)) << 12);
         for (int i = 0; i < N_PROC; i++)

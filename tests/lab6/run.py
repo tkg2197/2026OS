@@ -67,6 +67,7 @@ def main():
     ]
     if args.extended:
         cases.extend([
+            ("lazy fork", (TESTS / "lazy.c").read_text(), 3, {"lazy VM PASS": 1}),
             ("stress", (TESTS / "stress.c").read_text(), 8, {"LAB6 PASS": 1}),
             ("ASID slot reuse", (TESTS / "asid_reuse.c").read_text(), 4, {"ASID reuse PASS": 1}),
             ("root fault", ROOT_FAULT, 2, {"user fault pid=1": 1, "CHILD SURVIVED ROOT FAULT": 1}),

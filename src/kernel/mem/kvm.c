@@ -1,60 +1,149 @@
-#include "mod.h"
+#include "vm_internal.h"
 #include "../proc/mod.h"
 
 static pgtbl_t kernel_pgtbl;
 extern char trampoline[];
 
-// Only a detached or inactive page table may carry these temporary RSW bits.
-// Both newly linked tables and newly installed leaves are marked for rollback.
+// The owner serializes table edits. RSW marks new mappings and invalid
+// entries whose backing pages must survive until translation synchronization.
 #define PTE_STAGED (1ul << 8)
 #define PA_MAX (1ull << 56)
 #define PT_ENTRIES (PGSIZE / sizeof(pte_t))
 
 #define MEGAPAGE (1ul << VA_SHIFT(1))
 
-// Walk to the requested level, or return an existing larger leaf and its level.
-static pte_t *walk(pgtbl_t pgtbl, uint64 va, int *level, bool alloc, pte_t new_flag)
-{
-    if (!pgtbl || va >= VA_MAX)
-        return NULL;
+// Sv39 leaves no room for a counter inside a page-table page. Index the
+// side table by kernel frame; the owner serializes access to its page table.
+static struct table_usage {
+    uint16 valid_count;
+    bool known;
+} usage[KERN_PAGES];
 
-    pte_t *first_new = NULL;
-    for (int depth = 2; depth > *level; depth--)
-    {
-        pte_t *entry = &pgtbl[VA_TO_VPN(va, depth)];
-        if (*entry & PTE_V)
-        {
-            if (!PTE_CHECK(*entry))
-            {
+static pgtbl_t entry_table(pte_t *entry)
+{
+    return (pgtbl_t)ALIGN_DOWN((uint64)entry, PGSIZE);
+}
+
+static struct table_usage *table_usage(pgtbl_t table)
+{
+    return &usage[((uint64)table - (uint64)ALLOC_BEGIN) / PGSIZE];
+}
+
+static uint16 *valid_count(pgtbl_t table)
+{
+    struct table_usage *u = table_usage(table);
+    // A caller may have populated a table through a writable PTE.
+    if (!u->known) {
+        u->valid_count = 0;
+        for (unsigned i = 0; i < PT_ENTRIES; i++)
+            u->valid_count += !!(table[i] & PTE_V);
+        u->known = true;
+    }
+    return &u->valid_count;
+}
+
+static pgtbl_t alloc_table(void)
+{
+    pgtbl_t table = pmem_alloc(true);
+    if (table)
+        *table_usage(table) = (struct table_usage){ .known = true };
+    return table;
+}
+
+static void free_table(pgtbl_t table)
+{
+    table_usage(table)->known = false;
+    pmem_free((uint64)table, true);
+}
+
+void vm_begin(vm_txn_t *tx, pgtbl_t root, bool own_data)
+{
+    tx->root = root;
+    tx->own_data = own_data;
+    tx->first = (vm_log_t){ .runs = tx->local,
+                            .capacity = sizeof(tx->local) / sizeof(tx->local[0]) };
+    tx->head = &tx->first;
+}
+
+// Reserve the undo record before publishing the PTE, including on journal OOM.
+static int record(vm_txn_t *tx, pte_t *entry)
+{
+    vm_log_t *log = tx->head;
+    if (log->used) {
+        vm_run_t *last = &log->runs[log->used - 1];
+        if (entry_table(last->first) == entry_table(entry) &&
+            last->first + last->count == entry) {
+            last->count++;
+            return 0;
+        }
+    }
+    if (log->used == log->capacity) {
+        vm_log_t *next = pmem_alloc(true);
+        if (!next)
+            return -1;
+        *next = (vm_log_t){ .prev = log, .runs = (vm_run_t *)(next + 1),
+                           .capacity = (PGSIZE - sizeof(*next)) / sizeof(vm_run_t) };
+        tx->head = log = next;
+    }
+    log->runs[log->used++] = (vm_run_t){ .first = entry, .count = 1 };
+    return 0;
+}
+
+// Only child tables can be pruned; callers may supply their own root.
+static void change_count(pgtbl_t root, pgtbl_t table, int delta)
+{
+    if (table != root)
+        *valid_count(table) += delta;
+}
+
+static int install(vm_txn_t *tx, pte_t *entry, pte_t value)
+{
+    if (*entry & PTE_V)
+        return -1;
+    if (record(tx, entry) < 0)
+        return -1;
+    change_count(tx->root, entry_table(entry), 1);
+    *entry = value | PTE_V | PTE_STAGED;
+    return 0;
+}
+
+// Stop at the requested level, a larger leaf, or the first missing link.
+static pte_t *walk(pgtbl_t table, uint64 va, int *level, vm_txn_t *tx)
+{
+    if (!table || va >= VA_MAX)
+        return NULL;
+    for (int depth = 2; depth > *level; depth--) {
+        pte_t *entry = &table[VA_TO_VPN(va, depth)];
+        if (!(*entry & PTE_V)) {
+            if (!tx) {
                 *level = depth;
                 return entry;
             }
-            pgtbl = (pgtbl_t)PTE_TO_PA(*entry);
-            continue;
-        }
-        if (!alloc)
-            return NULL;
-        pgtbl = pmem_alloc(true);
-        if (!pgtbl)
-        {
-            // Sv39 has two intermediate levels. Only the first can have
-            // been created when allocating the second fails.
-            if (first_new)
-            {
-                pmem_free(PTE_TO_PA(*first_new), true);
-                *first_new = 0;
+            pgtbl_t child = alloc_table();
+            if (!child)
+                return NULL;
+            if (install(tx, entry, PA_TO_PTE(child)) < 0) {
+                free_table(child);
+                return NULL;
             }
-            return NULL;
+        } else if (!PTE_CHECK(*entry)) {
+            *level = depth;
+            return entry;
         }
-        *entry = PA_TO_PTE(pgtbl) | PTE_V | new_flag;
-        first_new = entry;
+        table = (pgtbl_t)PTE_TO_PA(*entry);
     }
-    return &pgtbl[VA_TO_VPN(va, *level)];
+    return &table[VA_TO_VPN(va, *level)];
 }
 
-static bool split_leaf(pte_t *entry, int level)
+pte_t *vm_lookup(pgtbl_t root, uint64 va, int *level)
 {
-    pgtbl_t child = pmem_alloc(true);
+    *level = 0;
+    return walk(root, va, level, NULL);
+}
+
+static bool split_leaf(pte_t *entry, int level, uint64 va, bool to_base)
+{
+    pgtbl_t child = alloc_table();
     if (!child)
         return false;
     uint64 pa = PTE_TO_PA(*entry);
@@ -62,6 +151,14 @@ static bool split_leaf(pte_t *entry, int level)
     uint64 step = 1ul << VA_SHIFT(level - 1);
     for (unsigned i = 0; i < PT_ENTRIES; i++)
         child[i] = PA_TO_PTE(pa + i * step) | flags;
+    table_usage(child)->valid_count = PT_ENTRIES;
+    // Build a multi-level split off-tree. Failure still leaves the original
+    // huge leaf intact even when only the second allocation failed.
+    if (to_base && level > 1 &&
+        !split_leaf(&child[VA_TO_VPN(va, level - 1)], level - 1, va, true)) {
+        free_table(child);
+        return false;
+    }
     __sync_synchronize();
     *entry = PA_TO_PTE(child) | PTE_V | (flags & PTE_G);
     return true;
@@ -76,19 +173,37 @@ static void user_table_changed(pgtbl_t table)
         p->tlb_clean_harts = 0;
 }
 
-pte_t *vm_getpte(pgtbl_t pgtbl, uint64 va, bool alloc)
+static void sync_table(pgtbl_t root)
 {
-    int level = 0;
-    pte_t *pte = walk(pgtbl, va, &level, alloc, 0);
-    if (level == 0)
-        return pte;
-    if (!alloc || !split_leaf(pte, level))
-        return NULL;
-    if (r_satp() == MAKE_SATP(pgtbl))
+    if (r_satp() == MAKE_SATP(root))
         sfence_vma();
     else
-        user_table_changed(pgtbl);
-    return vm_getpte(pgtbl, va, true);
+        user_table_changed(root);
+}
+
+pte_t *vm_getpte(pgtbl_t root, uint64 va, bool alloc)
+{
+    int level;
+    if (!alloc) {
+        pte_t *entry = vm_lookup(root, va, &level);
+        return level == 0 ? entry : NULL;
+    }
+    vm_txn_t tx;
+    vm_begin(&tx, root, false);
+    level = 0;
+    pte_t *entry = walk(root, va, &level, &tx);
+    if (entry && level) {
+        if (split_leaf(entry, level, va, true)) {
+            sync_table(root);
+            entry = vm_lookup(root, va, &level);
+        } else {
+            entry = NULL;
+        }
+    }
+    vm_finish(&tx, entry != NULL);
+    if (entry)
+        table_usage(entry_table(entry))->known = false; // Writable slot handed to caller.
+    return entry;
 }
 
 bool vm_valid_perm(int perm)
@@ -97,106 +212,150 @@ bool vm_valid_perm(int perm)
            (!(perm & PTE_W) || (perm & PTE_R));
 }
 
-int vm_stage_page(pgtbl_t pgtbl, uint64 va, uint64 pa, int perm)
+pte_t *vm_stage_table(vm_txn_t *tx, uint64 va)
 {
-    if (va % PGSIZE || pa % PGSIZE || pa >= PA_MAX || !vm_valid_perm(perm))
-        return -1;
     int level = 0;
-    pte_t *pte = walk(pgtbl, va, &level, true, PTE_STAGED);
-    if (!pte || (*pte & PTE_V))
-        return -1;
-    *pte = PA_TO_PTE(pa) | perm | PTE_V | PTE_MACHINE | PTE_STAGED;
-    return 0;
+    pte_t *entry = walk(tx->root, va, &level, tx);
+    return level == 0 ? entry : NULL;
 }
 
-static void finish(pgtbl_t pgtbl, int level, bool commit, bool free_data)
+int vm_stage_leaf(vm_txn_t *tx, pte_t *entry, uint64 pa, int perm)
 {
-    for (uint32 i = 0; i < PT_ENTRIES; i++)
-    {
-        pte_t pte = pgtbl[i];
-        if (!(pte & PTE_V))
-            continue;
-        if (level && PTE_CHECK(pte))
-            finish((pgtbl_t)PTE_TO_PA(pte), level - 1, commit, free_data);
-        if (!(pte & PTE_STAGED))
-            continue;
-        pgtbl[i] = commit ? pte & ~PTE_STAGED : 0;
-        if (!commit && (level || free_data))
-            pmem_free(PTE_TO_PA(pte), level != 0);
+    return install(tx, entry, PA_TO_PTE(pa) | perm | PTE_MACHINE);
+}
+
+void vm_finish(vm_txn_t *tx, bool commit)
+{
+    if (!tx->first.used)
+        return;
+
+    // Keep physical addresses in invalid entries until stale translations
+    // have been invalidated. The journal still reaches every detached table.
+    for (vm_log_t *log = tx->head; log; log = log->prev) {
+        for (unsigned i = log->used; i > 0; i--) {
+            vm_run_t run = log->runs[i - 1];
+            if (!commit)
+                change_count(tx->root, entry_table(run.first), -(int)run.count);
+            for (unsigned j = 0; j < run.count; j++)
+                run.first[j] &= commit ? ~PTE_STAGED : ~(pte_t)PTE_V;
+        }
+    }
+    sync_table(tx->root);
+
+    // Children were linked before any entries inside them were journaled.
+    // Reverse order therefore releases every child after its last entry.
+    for (vm_log_t *log = tx->head; log;) {
+        vm_log_t *prev = log->prev;
+        if (!commit) {
+            for (unsigned i = log->used; i > 0; i--) {
+                vm_run_t run = log->runs[i - 1];
+                for (unsigned j = run.count; j > 0; j--) {
+                    pte_t *entry = &run.first[j - 1];
+                    pte_t old = *entry;
+                    *entry = 0;
+                    if (PTE_CHECK(old))
+                        free_table((pgtbl_t)PTE_TO_PA(old));
+                    else if (tx->own_data)
+                        pmem_free(PTE_TO_PA(old), false);
+                }
+            }
+        }
+        if (prev)
+            pmem_free((uint64)log, true);
+        log = prev;
     }
 }
 
-void vm_finish(pgtbl_t pgtbl, bool commit, bool free_data)
+int vm_mappages(pgtbl_t root, uint64 va, uint64 pa, uint64 len, int perm)
 {
-    if (pgtbl) {
-        finish(pgtbl, 2, commit, free_data);
-        user_table_changed(pgtbl);
-    }
-}
-
-int vm_mappages(pgtbl_t pgtbl, uint64 va, uint64 pa, uint64 len, int perm)
-{
-    if (!pgtbl || va >= VA_MAX || !len || len > VA_MAX - va ||
+    if (!root || va >= VA_MAX || !len || len > VA_MAX - va ||
         va % PGSIZE || pa % PGSIZE || pa >= PA_MAX || !vm_valid_perm(perm))
         return -1;
     uint64 size = ALIGN_UP(len, PGSIZE);
     if (size > PA_MAX - pa)
         return -1;
 
-    for (uint64 off = 0; off < size; off += PGSIZE)
-    {
-        if (vm_stage_page(pgtbl, va + off, pa + off, perm) < 0)
-        {
-            vm_finish(pgtbl, false, false);
-            return -1;
-        }
+    vm_txn_t tx;
+    vm_begin(&tx, root, false);
+    uint64 end = va + size;
+    while (va < end) {
+        pte_t *entry = vm_stage_table(&tx, va);
+        if (!entry)
+            goto fail;
+        uint64 limit = MIN(end, ALIGN_DOWN(va, MEGAPAGE) + MEGAPAGE);
+        for (; va < limit; va += PGSIZE, pa += PGSIZE, entry++)
+            if (vm_stage_leaf(&tx, entry, pa, perm) < 0)
+                goto fail;
     }
-    vm_finish(pgtbl, true, false);
+    vm_finish(&tx, true);
     return 0;
+
+fail:
+    vm_finish(&tx, false);
+    return -1;
 }
 
-void vm_unmappages(pgtbl_t pgtbl, uint64 va, uint64 len, bool freeit)
+static void unmap_range(pgtbl_t root, pgtbl_t table, int level, uint64 va,
+                        uint64 end, bool freeit, bool sparse)
 {
-    assert(pgtbl && va < VA_MAX && len && len <= VA_MAX - va &&
-           va % PGSIZE == 0, "vm_unmappages: range");
-    uint64 start = va;
-    uint64 end = va + ALIGN_UP(len, PGSIZE);
-    bool active = r_satp() == MAKE_SATP(pgtbl);
-    while (va < end)
-    {
-        int level = 0;
-        pte_t *pte = walk(pgtbl, va, &level, false, 0);
-        assert(pte && (*pte & PTE_V) && !PTE_CHECK(*pte),
-               "vm_unmappages: missing leaf");
-        uint64 size = 1ul << VA_SHIFT(level);
-        assert(!freeit || level == 0, "vm_unmappages: huge backing has its own owner");
-        if ((va & (size - 1)) || size > end - va)
-        {
-            assert(split_leaf(pte, level), "vm_unmappages: cannot split leaf");
-            continue;
+    unsigned begin = VA_TO_VPN(va, level);
+    unsigned last = VA_TO_VPN(end - 1, level);
+    uint64 step = 1ul << VA_SHIFT(level);
+    bool removed = false;
+
+    for (unsigned i = begin; i <= last; i++) {
+        pte_t entry = table[i];
+        uint64 limit = MIN(end, ALIGN_DOWN(va, step) + step);
+        if (!(entry & PTE_V)) {
+            assert(sparse, "vm_unmappages: missing leaf");
+        } else {
+            if (level && !PTE_CHECK(entry) && limit - va != step) {
+                assert(!freeit && split_leaf(&table[i], level, va, false), "vm_unmappages: split leaf");
+                entry = table[i];
+            }
+            if (level && PTE_CHECK(entry)) {
+                pgtbl_t child = (pgtbl_t)PTE_TO_PA(entry);
+                unmap_range(root, child, level - 1, va, limit, freeit, sparse);
+                if (*valid_count(child) != 0) {
+                    va = limit;
+                    continue;
+                }
+            } else {
+                assert(!freeit || level == 0, "vm_unmappages: huge page ownership");
+            }
+            // A software marker distinguishes retirements from sparse holes.
+            change_count(root, table, -1);
+            table[i] = (entry & ~PTE_V) | PTE_STAGED;
+            removed = true;
         }
-        uint64 pa = PTE_TO_PA(*pte);
-        *pte = active && freeit ? (*pte & ~PTE_V) : 0;
-        if (freeit && !active)
-            pmem_free(pa, check_inkernel(pa));
-        va += size;
+        va = limit;
     }
-    if (!active) {
-        user_table_changed(pgtbl);
+    if (!removed)
         return;
-    }
-    sfence_vma();
-    if (freeit)
-    {
-        // Invalid entries retained the backing addresses until the local fence.
-        for (va = start; va < end; va += PGSIZE)
-        {
-            pte_t *pte = vm_getpte(pgtbl, va, false);
-            uint64 pa = PTE_TO_PA(*pte);
-            *pte = 0;
+    sync_table(root);
+    for (unsigned i = begin; i <= last; i++) {
+        pte_t entry = table[i];
+        if (!(entry & PTE_STAGED))
+            continue;
+        table[i] = 0;
+        uint64 pa = PTE_TO_PA(entry);
+        if (level && PTE_CHECK(entry))
+            free_table((pgtbl_t)pa);
+        else if (freeit)
             pmem_free(pa, check_inkernel(pa));
-        }
     }
+}
+
+void vm_unmappages(pgtbl_t root, uint64 va, uint64 len, bool freeit)
+{
+    assert(root && va < VA_MAX && len && len <= VA_MAX - va &&
+           va % PGSIZE == 0, "vm_unmappages: range");
+    unmap_range(root, root, 2, va, va + ALIGN_UP(len, PGSIZE), freeit, false);
+}
+
+void vm_unmap_sparse(pgtbl_t root, uint64 va, uint64 len)
+{
+    unmap_range(root, root, 2, va, va + len, true, true);
 }
 
 static void freewalk(pgtbl_t pgtbl, int level, bool free_user)
@@ -212,7 +371,7 @@ static void freewalk(pgtbl_t pgtbl, int level, bool free_user)
         else if (free_user && (pte & PTE_U))
             pmem_free(pa, false);
     }
-    pmem_free((uint64)pgtbl, true);
+    free_table(pgtbl);
 }
 
 void vm_freewalk(pgtbl_t pgtbl)
@@ -232,14 +391,17 @@ static int map_plic(pgtbl_t root)
 {
     _Static_assert(PLIC_BASE % MEGAPAGE == 0 && PLIC_SIZE % MEGAPAGE == 0,
                    "PLIC must cover whole 2 MiB pages");
-    for (uint64 pa = PLIC_BASE; pa < PLIC_BASE + PLIC_SIZE; pa += MEGAPAGE)
-    {
+    vm_txn_t tx;
+    vm_begin(&tx, root, false);
+    for (uint64 pa = PLIC_BASE; pa < PLIC_BASE + PLIC_SIZE; pa += MEGAPAGE) {
         int level = 1;
-        pte_t *pte = walk(root, pa, &level, true, 0);
-        if (!pte || (*pte & PTE_V))
+        pte_t *entry = walk(root, pa, &level, &tx);
+        if (!entry || install(&tx, entry, PA_TO_PTE(pa) | PTE_R | PTE_W | PTE_MACHINE) < 0) {
+            vm_finish(&tx, false);
             return -1;
-        *pte = PA_TO_PTE(pa) | PTE_V | PTE_R | PTE_W | PTE_MACHINE;
+        }
     }
+    vm_finish(&tx, true);
     return 0;
 }
 

@@ -101,6 +101,9 @@ static void failure_and_reuse(void)
     const unsigned long span = 70ul << 20;
     unsigned long heap = syscall(SYS_brk, 0);
     check(syscall(SYS_brk, heap + span) == heap + span, "large heap");
+    // Force the reserved heap resident so the child really runs out of pages.
+    for (unsigned long off = 0; off < span; off += PGSIZE)
+        *(volatile char *)(heap + off) = 1;
     check(syscall(SYS_fork) == -1, "fork OOM");
     check(syscall(SYS_wait, 0) == -1, "failed fork unpublished");
     check(syscall(SYS_brk, heap) == heap, "release large heap");
