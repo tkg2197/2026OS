@@ -89,7 +89,7 @@ $(TARGET)/kernel/%.o: $(KernelPath)/%.c
 
 # 链接生成内核ELF文件
 $(ELFKernel): $(KernelOBJ) $(KERNEL_LD)
-	$(LD) $(LDFLAGS) -T $(KERNEL_LD) $(KernelOBJ) -o $@
+	$(LD) $(LDFLAGS) -T $(KERNEL_LD) $(KernelOBJ) $(shell $(CC) -print-libgcc-file-name) -o $@
 
 # 清理目标：删除输出目录
 .PHONY: clean

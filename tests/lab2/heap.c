@@ -16,6 +16,7 @@ extern void _entry(void);
 #if HEAP_BAD_CASE == 0
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+#define SIZE_CLASSES 8
 #define STRESS_SLOTS 12
 #define STRESS_ROUNDS 64
 
@@ -41,9 +42,29 @@ static void check_bytes(uint8 *ptr, uint32 size, uint8 mark)
 
 static void check_restored(uint32 baseline)
 {
-    assert(kheap_pages() == 0, "heap test: empty pages retained");
+    assert(kheap_pages() == SIZE_CLASSES, "heap test: wrong number of cached pages");
     assert(pmem_freepages(true) == baseline,
            "heap test: physical pages not restored");
+}
+
+// 依次用到八个大小档，确认每个档位按需保留一页，后续用例从热缓存开始。
+static void heap_test_cache(void)
+{
+    uint32 before = pmem_freepages(true);
+    assert(kheap_pages() == 0, "heap test: eager page allocation");
+    for (unsigned i = 0; i < SIZE_CLASSES; i++) {
+        uint32 size = 32u << i;
+        void *p = kmalloc(size);
+        assert(p != NULL, "heap test: cold allocation failed");
+        kfree(p);
+        assert(kheap_pages() == i + 1 && pmem_freepages(true) == before - i - 1,
+               "heap test: class did not retain exactly one page");
+
+        void *again = kmalloc(size);
+        assert(again == p && pmem_freepages(true) == before - i - 1,
+               "heap test: cached page not reused");
+        kfree(again);
+    }
 }
 
 static void check_separate(uint8 *a, uint32 a_size,
@@ -63,8 +84,6 @@ static void heap_test_boundaries(void)
     };
     uint8 *blocks[ARRAY_LEN(sizes)];
     uint32 baseline = pmem_freepages(true);
-
-    assert(kheap_pages() == 0, "heap test: eager page allocation");
 
     for (unsigned i = 0; i < ARRAY_LEN(sizes); i++) {
         blocks[i] = kmalloc(sizes[i]);
@@ -105,40 +124,40 @@ static void heap_test_growth_and_reclaim(void)
         memset(blocks[i], (uint8)(i + 1), 64);
 
         if (i == 63) {
-            assert(kheap_pages() == 1, "heap test: 64 blocks need one page");
-            assert(pmem_freepages(true) + 1 == baseline,
+            assert(kheap_pages() == SIZE_CLASSES, "heap test: 64 blocks need one page");
+            assert(pmem_freepages(true) == baseline,
                    "heap test: first page usage wrong");
         }
     }
 
-    assert(kheap_pages() == 2, "heap test: 65 blocks need two pages");
-    assert(pmem_freepages(true) + 2 == baseline,
+    assert(kheap_pages() == SIZE_CLASSES + 1, "heap test: 65 blocks need two pages");
+    assert(pmem_freepages(true) + 1 == baseline,
            "heap test: growth page usage wrong");
     kheap_print();
 
     kfree(blocks[0]);
-    assert(kheap_pages() == 2, "heap test: live page reclaimed");
+    assert(kheap_pages() == SIZE_CLASSES + 1, "heap test: live page reclaimed");
 
     for (unsigned i = 1; i < 63; i++) {
         check_bytes(blocks[i], 64, (uint8)(i + 1));
         kfree(blocks[i]);
     }
 
-    assert(kheap_pages() == 2, "heap test: last live block ignored");
+    assert(kheap_pages() == SIZE_CLASSES + 1, "heap test: last live block ignored");
     check_bytes(blocks[63], 64, 64);
     kfree(blocks[63]);
 
-    assert(kheap_pages() == 1, "heap test: empty first page not reclaimed");
+    assert(kheap_pages() == SIZE_CLASSES + 1, "heap test: first empty page not cached");
     assert(pmem_freepages(true) + 1 == baseline,
-           "heap test: reclaimed page not returned to buddy");
+           "heap test: cached page returned to buddy");
 
     check_bytes(blocks[64], 64, 65);
     kfree(blocks[64]);
     check_restored(baseline);
 
-    /* 回收整页后重新申请：只检查可用性，不要求返回同一个地址。 */
+    /* 两页都变空后，保留先进入缓存的那一页。 */
     uint8 *again = kmalloc(64);
-    assert(again != NULL, "heap test: allocation after reclaim failed");
+    assert(again == blocks[0], "heap test: cached first page not reused");
     memset(again, 0x5a, 64);
     check_bytes(again, 64, 0x5a);
     kfree(again);
@@ -158,7 +177,7 @@ static void heap_test_bitmap_boundary(void)
             check_separate(blocks[i], 32, blocks[j], 32);
         memset(blocks[i], (uint8)(i + 1), 32);
     }
-    assert(kheap_pages() == 2, "heap test: bitmap page usage wrong");
+    assert(kheap_pages() == SIZE_CLASSES + 1, "heap test: bitmap page usage wrong");
     for (unsigned i = 0; i < 129; i++)
         check_bytes(blocks[i], 32, (uint8)(i + 1));
 
@@ -226,11 +245,11 @@ static void heap_test_bitmap_capacity(void)
         memset(blocks[i], (uint8)(i + 1), 32);
 
         if (i == 127)
-            assert(kheap_pages() == 1,
+            assert(kheap_pages() == SIZE_CLASSES,
                    "heap test: 32-byte class did not fit 128 blocks");
     }
 
-    assert(kheap_pages() == 2, "heap test: 129 small blocks need two pages");
+    assert(kheap_pages() == SIZE_CLASSES + 1, "heap test: 129 small blocks need two pages");
 
     for (unsigned i = 0; i < 129; i++)
         check_bytes(blocks[i], 32, (uint8)(i + 1));
@@ -288,11 +307,13 @@ static void heap_test_exhaustion(void)
         count++;
     }
 
-    assert(count == baseline, "heap test: wrong exhaustion capacity");
+    assert(count == baseline + 1, "heap test: wrong exhaustion capacity");
     assert(pmem_freepages(true) == 0, "heap test: exhaustion left free pages");
-    assert(kheap_pages() == baseline, "heap test: exhausted page count wrong");
+    assert(kheap_pages() == baseline + SIZE_CLASSES, "heap test: exhausted page count wrong");
     assert(kmalloc(4096) == NULL, "heap test: exhaustion did not return NULL");
-    assert(kmalloc(1) == NULL, "heap test: other class ignored exhaustion");
+    void *small = kmalloc(1);
+    assert(small != NULL, "heap test: other class lost its cached page");
+    kfree(small);
     assert(pmem_try_alloc(true) == NULL,
            "heap test: physical try allocation ignored exhaustion");
 
@@ -394,6 +415,7 @@ void main(void)
 
         assert(NCPU == 2, "heap test: run with two CPUs");
 
+        heap_test_cache();
         heap_test_boundaries();
         heap_test_growth_and_reclaim();
         heap_test_bitmap_boundary();
