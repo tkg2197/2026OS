@@ -149,6 +149,20 @@ static void format(struct printbuf *out, const char *fmt, va_list ap)
     }
 }
 
+// The UART bottom half calls with interrupts enabled. If a concurrent printf
+// consumes the available FIFO space, retry after releasing the print lock.
+void console_write(const char *buf, unsigned int len)
+{
+    while (len) {
+        if (!uart_tx_ready() || !spinlock_try_acquire(&print_lk))
+            continue;
+        unsigned int sent = uart_try_write(buf, len);
+        spinlock_release(&print_lk);
+        buf += sent;
+        len -= sent;
+    }
+}
+
 void printf(const char *fmt, ...)
 {
     struct printbuf out;

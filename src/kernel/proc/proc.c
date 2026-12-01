@@ -4,7 +4,7 @@
 extern char trampoline[];
 extern void swtch(context_t *old, context_t *new);
 
-static proc_t proc_list[N_PROC];
+static proc_t proc_list[N_SCHED_SLOTS];
 static proc_t *proczero;
 static spinlock_t pid_lock;
 static spinlock_t wait_lock;
@@ -49,18 +49,38 @@ static int load_initcode(proc_t *p)
     return 0;
 }
 
+static void uart_worker_entry(void)
+{
+    spinlock_release(&myproc()->lk);
+    intr_on();
+    uart_echo_worker();
+}
+
+void proc_wake_uart(void)
+{
+    proc_t *p = &proc_list[UART_WORKER_SLOT];
+    spinlock_acquire(&p->lk);
+    if (p->state == SLEEPING)
+        p->state = RUNNABLE;
+    spinlock_release(&p->lk);
+}
+
 void proc_init(void)
 {
     spinlock_init(&pid_lock, "pid");
     spinlock_init(&wait_lock, "wait");
     next_pid = 1;
-    for (int i = 0; i < N_PROC; i++)
+    for (int i = 0; i < N_SCHED_SLOTS; i++)
     {
         proc_t *p = &proc_list[i];
         spinlock_init(&p->lk, "proc");
         p->state = UNUSED;
         p->kstack = KSTACK(i);
     }
+    proc_t *worker = &proc_list[UART_WORKER_SLOT];
+    worker->ctx.ra = (uint64)uart_worker_entry;
+    worker->ctx.sp = worker->kstack + PGSIZE;
+    worker->state = RUNNABLE;
 }
 
 static int alloc_pid(void)
@@ -294,6 +314,14 @@ int proc_wait(uint64 user_addr)
     }
 }
 
+void proc_sleep_locked(proc_t *p, void *channel)
+{
+    p->sleep_space = channel;
+    p->state = SLEEPING;
+    proc_sched();
+    p->sleep_space = NULL;
+}
+
 void proc_sleep(void *sleep_space, spinlock_t *lock)
 {
     proc_t *p = myproc();
@@ -303,11 +331,7 @@ void proc_sleep(void *sleep_space, spinlock_t *lock)
     // Holding both locks briefly closes the check-to-sleep window.
     spinlock_acquire(&p->lk);
     spinlock_release(lock);
-    p->sleep_space = sleep_space;
-    p->state = SLEEPING;
-    proc_sched();
-
-    p->sleep_space = NULL;
+    proc_sleep_locked(p, sleep_space);
     spinlock_release(&p->lk);
     spinlock_acquire(lock);
 }
@@ -359,7 +383,7 @@ void proc_scheduler(void)
         intr_on();
         intr_off();
         bool ran = false;
-        for (proc_t *p = proc_list; p < proc_list + N_PROC; p++)
+        for (proc_t *p = proc_list; p < proc_list + N_SCHED_SLOTS; p++)
         {
             spinlock_acquire(&p->lk);
             if (p->state == RUNNABLE)

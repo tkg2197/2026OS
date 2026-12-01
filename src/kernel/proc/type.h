@@ -114,3 +114,6 @@ typedef struct proc
 
 // 系统中最多同时存在N_PROC个进程
 #define N_PROC 32
+// The UART worker has a guarded kernel stack and no user PID or address space.
+#define UART_WORKER_SLOT N_PROC
+#define N_SCHED_SLOTS (N_PROC + 1)

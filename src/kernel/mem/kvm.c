@@ -240,7 +240,7 @@ void kvm_init(void)
         vm_mappages(root, data, data, (uint64)ALLOC_END - data, PTE_R | PTE_W) ||
         vm_mappages(root, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X))
         goto fail;
-    for (int i = 0; i < N_PROC; i++)
+    for (int i = 0; i < N_SCHED_SLOTS; i++)
     {
         void *stack = pmem_alloc(true);
         if (!stack)
@@ -255,7 +255,7 @@ void kvm_init(void)
     return;
 
 free_stacks:
-    for (int i = 0; i < N_PROC; i++)
+    for (int i = 0; i < N_SCHED_SLOTS; i++)
     {
         pte_t *pte = vm_getpte(root, KSTACK(i), false);
         if (!pte || !(*pte & PTE_V))

@@ -132,7 +132,7 @@ functions:
     - OpenSBI已允许S-mode读取time计数器。
     effects: []
     post:
-    - 返回当前64位硬件时间计数，不表示system_timer.ticks。
+    - 返回当前64位硬件时间计数，不表示共享 ticks。
   "void intr_on(void);":
     pre:
     - 当前hart不在push_off尚未配对退出的区域。

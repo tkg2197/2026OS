@@ -13,6 +13,9 @@ int proc_wait(uint64 addr);                         // 等待子进程退出
 void proc_exit(int exit_state) __attribute__((noreturn));                     // 进程退出
 void proc_yield(void);                                  // 进程放弃CPU
 void proc_sleep(void *sleep_space, spinlock_t *lk); // 进程睡眠
+// Caller holds p->lk and is sleeping the current process.
+void proc_sleep_locked(proc_t *p, void *channel);
+void proc_wake_uart(void);
 void proc_wakeup(void *sleep_space);                // 进程唤醒
 void proc_sched(void);                                  // 进程切换到调度器
 void proc_scheduler(void) __attribute__((noreturn));
