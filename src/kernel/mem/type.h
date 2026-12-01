@@ -3,14 +3,8 @@
 
 /*---------------------------------- 关于物理内存 ---------------------------------------*/
 
-/*
-    物理内存管理的核心是空闲页面组成的单链表:
-    kern_reagion和user_region的list_head字段是链表的头节点
-    物理页的分配就是将list_head->next移出链表
-    物理页的回收就是将node插入list_head->next
-    你可能注意到了:我们没有一个和物理页数量一样多的page_node数组
-    那是因为:当page位于空闲页链表时, 它最前面的64bit会被特别设置为next指针, 当它被分配出去后则作为普通的空间
-*/
+/* Buddy 每一阶的空闲块各组成一条双向链表。
+ * 前后指针保存在空闲块首页中，分配后这段空间也交给调用者。 */
 
 // 物理页是最基本的资源单位, 大小设置为4KB
 #define PGSIZE 4096
@@ -18,6 +12,7 @@
 // 物理页节点
 typedef struct page_node
 {
+    struct page_node *prev;
     struct page_node *next;
 } page_node_t;
 
