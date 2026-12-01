@@ -67,6 +67,15 @@ static bool split_leaf(pte_t *entry, int level)
     return true;
 }
 
+// Published user tables are private to their running process. Detached
+// tables will be synchronized on first use, after construction is complete.
+static void user_table_changed(pgtbl_t table)
+{
+    proc_t *p = myproc();
+    if (p && p->pgtbl == table)
+        p->tlb_clean_harts = 0;
+}
+
 pte_t *vm_getpte(pgtbl_t pgtbl, uint64 va, bool alloc)
 {
     int level = 0;
@@ -77,6 +86,8 @@ pte_t *vm_getpte(pgtbl_t pgtbl, uint64 va, bool alloc)
         return NULL;
     if (r_satp() == MAKE_SATP(pgtbl))
         sfence_vma();
+    else
+        user_table_changed(pgtbl);
     return vm_getpte(pgtbl, va, true);
 }
 
@@ -117,8 +128,10 @@ static void finish(pgtbl_t pgtbl, int level, bool commit, bool free_data)
 
 void vm_finish(pgtbl_t pgtbl, bool commit, bool free_data)
 {
-    if (pgtbl)
+    if (pgtbl) {
         finish(pgtbl, 2, commit, free_data);
+        user_table_changed(pgtbl);
+    }
 }
 
 int vm_mappages(pgtbl_t pgtbl, uint64 va, uint64 pa, uint64 len, int perm)
@@ -148,7 +161,6 @@ void vm_unmappages(pgtbl_t pgtbl, uint64 va, uint64 len, bool freeit)
            va % PGSIZE == 0, "vm_unmappages: range");
     uint64 start = va;
     uint64 end = va + ALIGN_UP(len, PGSIZE);
-    // User tables are private and the trampoline fences on every table switch.
     bool active = r_satp() == MAKE_SATP(pgtbl);
     while (va < end)
     {
@@ -169,8 +181,10 @@ void vm_unmappages(pgtbl_t pgtbl, uint64 va, uint64 len, bool freeit)
             pmem_free(pa, check_inkernel(pa));
         va += size;
     }
-    if (!active)
+    if (!active) {
+        user_table_changed(pgtbl);
         return;
+    }
     sfence_vma();
     if (freeit)
     {
@@ -270,8 +284,12 @@ fail:
 void kvm_inithart(void)
 {
     sfence_vma();
-    w_satp(MAKE_SATP(kernel_pgtbl));
+    uint64 kernel_satp = MAKE_SATP(kernel_pgtbl);
+    w_satp(kernel_satp | SATP_ASID_MASK);
+    uint16 max_asid = (r_satp() & SATP_ASID_MASK) >> SATP_ASID_SHIFT;
+    w_satp(kernel_satp);
     sfence_vma();
+    mycpu()->max_asid = max_asid;
 }
 
 static void print_entries(pgtbl_t table, int level)

@@ -102,6 +102,8 @@ typedef struct proc
     int exit_code;         // 进程退出状态(父进程关心)
     void *sleep_space;     // 进程睡眠位置(等待的资源)
 
+    uint16 slot_asid;       // User slot + 1; the kernel reserves ASID 0.
+    uint64 tlb_clean_harts; // Harts synchronized since the last page-table change.
     pgtbl_t pgtbl;       // 用户态页表
     uint64 heap_top;     // 用户堆顶(以字节为单位)
     uint64 ustack_npage; // 用户栈占用的页面数量

@@ -105,6 +105,8 @@ proc_t *proc_alloc(void)
     return NULL;
 
 found:
+    p->slot_asid = (uint16)(p - proc_list + 1);
+    p->tlb_clean_harts = 0; // A recycled slot can still be cached on any hart.
     p->state = EMBRYO;
     p->pid = alloc_pid();
     if (p->pid < 0)
