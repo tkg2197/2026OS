@@ -39,3 +39,11 @@ int strncmp(const char *p, const char *q, uint32 n)
         return 0;
     return (uint8)*p - (uint8)*q;
 }
+
+int strlen(const char *str)
+{
+    int len = 0;
+    while (str[len])
+        len++;
+    return len;
+}
