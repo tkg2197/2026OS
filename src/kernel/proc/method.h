@@ -21,3 +21,5 @@ void proc_wakeup(void *sleep_space);                // 进程唤醒
 void proc_sched(void);                                  // 进程切换到调度器
 void proc_scheduler(void) __attribute__((noreturn));
 void proc_return(void) __attribute__((noreturn));                              // 调度器选择合适的进程执行
+
+int proc_exec(char *path, char **argv);

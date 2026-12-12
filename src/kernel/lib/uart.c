@@ -125,31 +125,6 @@ static unsigned int read_batch(uint8 *buf)
     return n;
 }
 
-static void echo_batch(const uint8 *buf, unsigned int n)
-{
-    char out[TX_FIFO_BURST];
-    unsigned int len = 0;
-    for (unsigned int i = 0; i < n; i++) {
-        // Keep each erase or newline together across concurrent print calls.
-        if (sizeof(out) - len < 3) {
-            console_write(out, len);
-            len = 0;
-        }
-        uint8 c = buf[i];
-        if (c == '\b' || c == 0x7f) {
-            out[len++] = '\b';
-            out[len++] = ' ';
-            out[len++] = '\b';
-        } else if (c == '\r' || c == '\n') {
-            out[len++] = '\r';
-            out[len++] = '\n';
-        } else {
-            out[len++] = c;
-        }
-    }
-    console_write(out, len);
-}
-
 void uart_echo_worker(void)
 {
     uint8 buf[RX_BATCH];
@@ -159,6 +134,7 @@ void uart_echo_worker(void)
             proc_sleep(rx_ring, &rx_lock);
         unsigned int n = read_batch(buf);
         spinlock_release(&rx_lock);
-        echo_batch(buf, n);
+        for (unsigned int i = 0; i < n; i++)
+            cons_edit(buf[i]);
     }
 }

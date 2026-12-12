@@ -56,3 +56,15 @@ typedef struct cpu
     proc_t *proc;  // cpu上运行的进程
     context_t ctx; // 内核自身上下文
 } cpu_t;
+
+#define CONSOLE_INPUT_BUF 128
+
+// console
+typedef struct console
+{
+    spinlock_t lk;
+    char buf[CONSOLE_INPUT_BUF];
+    uint32 read_idx;
+    uint32 writ_idx;
+    uint32 edit_idx;
+} console_t;

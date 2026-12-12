@@ -87,7 +87,7 @@ static int load_initcode(proc_t *p)
     if (uvm_ustack_grow(p->pgtbl, 0, USER_STACK_TOP - PGSIZE) < 0)
         return -1;
 
-    p->heap_top = USER_HEAP_BASE;
+    p->heap_base = p->heap_top = USER_HEAP_BASE;
     p->ustack_npage = 1;
     p->mmap = NULL;
     p->tf->sp = USER_STACK_TOP;
@@ -126,6 +126,8 @@ void proc_init(void)
         spinlock_init(&p->lk, "proc");
         p->state = UNUSED;
         p->kstack = KSTACK(i);
+        p->cwd = NULL;
+        memset(p->open_file, 0, sizeof(p->open_file));
     }
     proc_t *worker = &proc_list[UART_WORKER_SLOT];
     worker->ctx.ra = (uint64)uart_worker_entry;
@@ -186,6 +188,20 @@ fail:
     return NULL;
 }
 
+static void release_files(proc_t *p)
+{
+    for (int fd = 0; fd < N_OPEN_FILE_PER_PROC; fd++) {
+        if (p->open_file[fd]) {
+            file_close(p->open_file[fd]);
+            p->open_file[fd] = NULL;
+        }
+    }
+    if (p->cwd) {
+        inode_put(p->cwd);
+        p->cwd = NULL;
+    }
+}
+
 void proc_free(proc_t *p)
 {
     assert(spinlock_holding(&p->lk) &&
@@ -200,6 +216,7 @@ void proc_free(proc_t *p)
     if (reaping_child)
         spinlock_release(&wait_lock);
 
+    release_files(p);
     uvm_destroy_pgtbl(p->pgtbl);
     if (p->tf)
         pmem_free((uint64)p->tf, true);
@@ -213,7 +230,7 @@ void proc_free(proc_t *p)
     p->pgtbl = NULL;
     p->tf = NULL;
     p->pid = 0;
-    p->heap_top = 0;
+    p->heap_base = p->heap_top = 0;
     p->ustack_npage = 0;
     p->exit_code = 0;
     p->sleep_space = NULL;
@@ -254,8 +271,15 @@ void proc_return(void)
     p->tf->user_to_kern_sp = p->kstack + PGSIZE;
     p->tf->user_to_kern_trapvector = (uint64)trap_user_handler;
     spinlock_release(&p->lk);
-    if (p == proczero)
+    if (p == proczero) {
         fs_init();
+        p->cwd = inode_get(ROOT_INODE);
+        p->open_file[0] = file_open("/dev/stdin", FILE_OPEN_READ);
+        p->open_file[1] = file_open("/dev/stdout", FILE_OPEN_WRITE);
+        p->open_file[2] = file_open("/dev/stderr", FILE_OPEN_WRITE);
+        assert(p->cwd && p->open_file[0] && p->open_file[1] && p->open_file[2],
+               "proczero files");
+    }
     trap_user_return();
 }
 
@@ -292,6 +316,11 @@ int proc_fork(void)
         spinlock_release(&child->lk);
         return -1;
     }
+    child->cwd = inode_dup(parent->cwd);
+    for (int fd = 0; fd < N_OPEN_FILE_PER_PROC; fd++)
+        if (parent->open_file[fd])
+            child->open_file[fd] = file_dup(parent->open_file[fd]);
+    child->heap_base = parent->heap_base;
     child->heap_top = parent->heap_top;
     child->ustack_npage = parent->ustack_npage;
     // Only the user PC and the general registers (ra through t6) are inherited.
@@ -349,7 +378,7 @@ static void proc_reparent(proc_t *parent)
 void proc_exit(int exit_code)
 {
     proc_t *p = myproc();
-    buffer_release_owned();
+    release_files(p);
     spinlock_acquire(&wait_lock);
     proc_reparent(p);
     wake_waiter(p->parent);

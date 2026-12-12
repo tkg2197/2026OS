@@ -348,9 +348,17 @@ int uvm_munmap(uint64 begin, uint32 npages)
     return 0;
 }
 
-uint64 uvm_heap_grow(pgtbl_t pgtbl, uint64 cur, uint32 len)
+uint64 uvm_heap_grow(pgtbl_t pgtbl, uint64 cur, uint32 len, int flag)
 {
-    if (!pgtbl || cur < USER_HEAP_BASE || cur > MMAP_BEGIN || len > MMAP_BEGIN - cur)
+    if (!pgtbl || cur < USER_BASE || cur > MMAP_BEGIN || len > MMAP_BEGIN - cur ||
+        !vm_valid_perm(flag))
+        return -1;
+    // brk 继续按需分配。exec 的新页表必须在装入各段前备好物理页。
+    proc_t *p = myproc();
+    if (p && p->pgtbl == pgtbl && flag == (PTE_R | PTE_W))
+        return cur + len;
+    uint64 begin = ALIGN_UP(cur, PGSIZE), end = ALIGN_UP(cur + len, PGSIZE);
+    if (begin < end && alloc_range(pgtbl, begin, end, flag | PTE_U) < 0)
         return -1;
     return cur + len;
 }

@@ -54,7 +54,9 @@ InitcodeHeader = $(TARGET)/user/initcode.h
 KernelSourceFile = $(wildcard $(KernelPath)/*.c) $(wildcard $(KernelPath)/*.S)
 KernelSourceFile += $(wildcard $(KernelPath)/*/*.c) $(wildcard $(KernelPath)/*/*.S)
 # 收集用户态源代码文件
-UserSourceFile = $(wildcard $(UserPath)/*.c)
+UserSourceFile = $(UserPath)/initcode.c
+UserLib = $(TARGET)/user/syscall.o $(TARGET)/user/help.o
+TestELF = $(patsubst $(UserPath)/%.c,$(TARGET)/user/%.elf,$(wildcard $(UserPath)/test_*.c))
 
 # 生成目标文件（.o）路径列表
 KernelOBJ = $(patsubst $(KernelPath)/%.S, $(TARGET)/kernel/%.o, $(filter %.S, $(KernelSourceFile)))
@@ -81,7 +83,7 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
 # 引入编译器生成的依赖文件(.d)
 # CFLAGS中的-MD会为每个.o生成同名的.d文件, 里面记录了该目标文件依赖的所有头文件
 # 不引入它们的话, 修改头文件(例如timer/type.h中的INTERVAL)不会触发重新编译
--include $(KernelOBJ:.o=.d) $(UserOBJ:.o=.d)
+-include $(KernelOBJ:.o=.d) $(UserOBJ:.o=.d) $(UserLib:.o=.d) $(TestELF:.elf=.d)
 
 # 生成GDB初始化文件
 .gdbinit: Makefile
@@ -126,8 +128,11 @@ $(TARGET):
 $(TARGET)/mkfs/mkfs: src/mkfs/mkfs.c src/mkfs/mkfs.h | $(TARGET)
 	gcc -std=gnu11 -Wall -Werror -o $@ $<
 
-$(DISKIMG): $(TARGET)/mkfs/mkfs
-	$< $@
+$(TARGET)/user/%.elf: $(TARGET)/user/%.o $(UserLib) user_test.ld
+	$(LD) $(LDFLAGS) -s -T user_test.ld $< $(UserLib) -o $@
+
+$(DISKIMG): $(TARGET)/mkfs/mkfs $(TestELF)
+	$< $@ $(TestELF)
 
 # 编译规则：将汇编文件(.S)编译为目标文件(.o)
 $(TARGET)/kernel/%.o: $(KernelPath)/%.S | $(TARGET)

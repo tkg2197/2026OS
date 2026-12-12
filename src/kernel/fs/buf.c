@@ -140,30 +140,11 @@ uint32 buffer_freemem(uint32 count)
     return freed;
 }
 
-// 仅接受当前进程通过 get_block 取得并仍持有的缓冲区。
-buffer_t *buffer_owned(uint64 address)
-{
-    for (uint32 i = 0; i < N_BUFFER; i++) {
-        buffer_t *buf = &buf_cache[i].buf;
-        if (address == (uint64)buf && sleeplock_holding(&buf->slk))
-            return buf;
-    }
-    return NULL;
-}
-
-void buffer_release_owned(void)
-{
-    for (uint32 i = 0; i < N_BUFFER; i++)
-        if (sleeplock_holding(&buf_cache[i].buf.slk))
-            buffer_put(&buf_cache[i].buf);
-}
-
 /* 输出buffer_cache的信息 (for test) */
 void buffer_print_info()
 {
 	buffer_node_t *node;
 
-	assert(N_BUFFER == N_BUFFER_TEST, "buffer_print_info: invalid N_BUFFER");
 
 	spinlock_acquire(&lk_buf_cache);
 

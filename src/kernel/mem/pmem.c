@@ -108,3 +108,13 @@ void pmem_free(uint64 page, bool in_kernel)
     region->allocable++;
     spinlock_release(&region->lk);
 }
+
+void pmem_stat(uint32 *kernel, uint32 *user)
+{
+    spinlock_acquire(&kern_region.lk);
+    *kernel = kern_region.allocable;
+    spinlock_release(&kern_region.lk);
+    spinlock_acquire(&user_region.lk);
+    *user = user_region.allocable;
+    spinlock_release(&user_region.lk);
+}
