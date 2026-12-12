@@ -103,7 +103,7 @@ void trap_kernel_handler()
     w_sstatus(sstatus);
 }
 
-// 外设中断处理 (基于PLIC，lab-3只需要识别和处理UART中断)
+// 外设中断处理
 void external_interrupt_handler()
 {
     int irq = plic_claim();
@@ -111,6 +111,12 @@ void external_interrupt_handler()
         return;
     if (irq == UART_IRQ)
         uart_intr();
+    else if (irq == DISK_IRQ)
+#ifdef VISIONFIVE2
+        sdio_disk_intr();
+#else
+        virtio_disk_intr();
+#endif
     else
         printf("unexpected external IRQ %d\n", irq);
     plic_complete(irq);

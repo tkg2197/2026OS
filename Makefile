@@ -62,9 +62,14 @@ KernelOBJ += $(patsubst $(KernelPath)/%.c, $(TARGET)/kernel/%.o, $(filter %.c, $
 UserOBJ = $(patsubst $(UserPath)/%.c, $(TARGET)/user/%.o, $(filter %.c, $(UserSourceFile)))
 
 # QEMU模拟器配置
+DISKIMG = $(TARGET)/mkfs/disk.img
 QEMU     = qemu-system-riscv64  # 指定QEMU程序
 QEMUOPTS = -machine virt -bios default -kernel $(ELFKernel)  # 使用OpenSBI启动S-mode内核
 QEMUOPTS += -m 130M -smp $(CPUNUM) -nographic  # 物理内存从0x80000000到0x88200000
+
+QEMUOPTS += -global virtio-mmio.force-legacy=true
+QEMUOPTS += -drive file=$(DISKIMG),if=none,format=raw,id=x0
+QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
 # 调试相关配置
 GDBPORT = $(shell expr `id -u` % 5000 + 25000)  # 动态计算GDB端口号
@@ -89,7 +94,7 @@ run: build
 	$(QEMU) $(QEMUOPTS)
 
 # 调试目标：启动带GDB调试的QEMU
-debug: $(ELFKernel) .gdbinit
+debug: build .gdbinit
 	$(QEMU) $(QEMUOPTS) -S $(QEMUGDB)
 else
 run debug:
@@ -98,7 +103,7 @@ run debug:
 endif
 
 # 构建目标：创建输出目录并编译内核
-build: $(TARGET) $(ELFKernel)
+build: $(TARGET) $(ELFKernel) $(DISKIMG)
 ifeq ($(PLATFORM),vf2)
 build: $(NakedKernel)
 endif
@@ -113,9 +118,16 @@ $(TARGET):
 	@mkdir -p $(TARGET)/kernel/lib
 	@mkdir -p $(TARGET)/kernel/mem
 	@mkdir -p $(TARGET)/kernel/trap
+	@mkdir -p $(TARGET)/kernel/fs $(TARGET)/mkfs
 	@mkdir -p $(TARGET)/kernel/proc
 	@mkdir -p $(TARGET)/kernel/syscall
 	@mkdir -p $(TARGET)/user
+
+$(TARGET)/mkfs/mkfs: src/mkfs/mkfs.c src/mkfs/mkfs.h | $(TARGET)
+	gcc -std=gnu11 -Wall -Werror -o $@ $<
+
+$(DISKIMG): $(TARGET)/mkfs/mkfs
+	$< $@
 
 # 编译规则：将汇编文件(.S)编译为目标文件(.o)
 $(TARGET)/kernel/%.o: $(KernelPath)/%.S | $(TARGET)

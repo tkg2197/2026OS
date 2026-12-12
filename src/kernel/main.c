@@ -1,4 +1,5 @@
 #include "arch/mod.h"
+#include "fs/mod.h"
 #include "lib/mod.h"
 #include "mem/mod.h"
 #include "trap/mod.h"
@@ -25,6 +26,11 @@ void main(void)
         // trap中各个CPU共享的初始化: PLIC和系统时钟
         // 必须放在其他hart启动之前, 否则它们可能在初始化完成前就走进中断
         trap_kernel_init();
+#ifdef VISIONFIVE2
+        sdio_disk_init();
+#else
+        virtio_disk_init();
+#endif
 
         __atomic_store_n(&initialized, 1, __ATOMIC_RELEASE);
 

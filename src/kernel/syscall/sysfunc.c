@@ -85,3 +85,93 @@ uint64 sys_sleep(void)
     timer_wait(arg_raw(0));
     return 0;
 }
+
+uint64 sys_alloc_block(void)
+{
+    return bitmap_alloc_block();
+}
+
+uint64 sys_free_block(void)
+{
+    uint64 block = arg_raw(0);
+    if (block < sb.data_firstblock || block >= sb.total_blocks)
+        return -1;
+    bitmap_free_block(block);
+    return 0;
+}
+
+uint64 sys_alloc_inode(void)
+{
+    return bitmap_alloc_inode();
+}
+
+uint64 sys_free_inode(void)
+{
+    uint64 ino = arg_raw(0);
+    if (ino >= sb.total_inodes)
+        return -1;
+    bitmap_free_inode(ino);
+    return 0;
+}
+
+uint64 sys_show_bitmap(void)
+{
+    if (arg_raw(0) > 1)
+        return -1;
+    bitmap_print(arg_raw(0) == 0);
+    return 0;
+}
+
+uint64 sys_get_block(void)
+{
+    if (arg_raw(0) >= sb.total_blocks)
+        return -1;
+    buffer_t *buf = buffer_get(arg_raw(0));
+    return buf ? (uint64)buf : (uint64)-1;
+}
+
+uint64 sys_put_block(void)
+{
+    buffer_t *buf = buffer_owned(arg_raw(0));
+    if (!buf)
+        return -1;
+    buffer_put(buf);
+    return 0;
+}
+
+uint64 sys_read_block(void)
+{
+    buffer_t *buf = buffer_owned(arg_raw(0));
+    if (!buf)
+        return -1;
+    return uvm_copyout(myproc()->pgtbl, arg_raw(1), (uint64)buf->data, BLOCK_SIZE);
+}
+
+uint64 sys_write_block(void)
+{
+    buffer_t *buf = buffer_owned(arg_raw(0));
+    if (!buf)
+        return -1;
+    void *page = pmem_alloc(true);
+    if (!page)
+        return -1;
+    int result = uvm_copyin(myproc()->pgtbl, (uint64)page, arg_raw(1), BLOCK_SIZE);
+    if (!result) {
+        memmove(buf->data, page, BLOCK_SIZE);
+        buffer_write(buf);
+    }
+    pmem_free((uint64)page, true);
+    return result;
+}
+
+uint64 sys_show_buffer(void)
+{
+    buffer_print_info();
+    return 0;
+}
+
+uint64 sys_flush_buffer(void)
+{
+    buffer_freemem(arg_raw(0));
+    return 0;
+}

@@ -254,6 +254,8 @@ void proc_return(void)
     p->tf->user_to_kern_sp = p->kstack + PGSIZE;
     p->tf->user_to_kern_trapvector = (uint64)trap_user_handler;
     spinlock_release(&p->lk);
+    if (p == proczero)
+        fs_init();
     trap_user_return();
 }
 
@@ -347,6 +349,7 @@ static void proc_reparent(proc_t *parent)
 void proc_exit(int exit_code)
 {
     proc_t *p = myproc();
+    buffer_release_owned();
     spinlock_acquire(&wait_lock);
     proc_reparent(p);
     wake_waiter(p->parent);

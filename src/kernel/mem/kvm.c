@@ -1,4 +1,5 @@
 #include "vm_internal.h"
+#include "../fs/mod.h"
 #include "../proc/mod.h"
 
 static pgtbl_t kernel_pgtbl;
@@ -183,6 +184,8 @@ void vm_sync_table(pgtbl_t root)
 
 pte_t *vm_getpte(pgtbl_t root, uint64 va, bool alloc)
 {
+    if (!root)
+        root = kernel_pgtbl;
     int level;
     if (!alloc) {
         pte_t *entry = vm_lookup(root, va, &level);
@@ -411,6 +414,7 @@ void kvm_init(void)
     uint64 data = (uint64)KERNEL_DATA;
     if (!root ||
         vm_mappages(root, UART_BASE, UART_BASE, PGSIZE, PTE_R | PTE_W) ||
+        vm_mappages(root, DISK_BASE, DISK_BASE, PGSIZE, PTE_R | PTE_W) ||
         map_plic(root) ||
         vm_mappages(root, KERNEL_BASE, KERNEL_BASE, data - KERNEL_BASE, PTE_R | PTE_X) ||
         vm_mappages(root, data, data, (uint64)ALLOC_END - data, PTE_R | PTE_W) ||
