@@ -51,8 +51,8 @@ uint32 dentry_search(inode_t *ip, char *name);
 uint32 dentry_create(inode_t *ip, uint32 inode_num, char *name);
 uint32 dentry_delete(inode_t *ip, char *name);
 void dentry_print(inode_t *ip);
-inode_t* path_to_inode(char *path);
-inode_t* path_to_parent_inode(char *path, char *name);
+inode_t* path_to_inode(const char *path);
+inode_t* path_to_parent_inode(const char *path, char *name);
 
 /* fs.c: 文件系统 */
 

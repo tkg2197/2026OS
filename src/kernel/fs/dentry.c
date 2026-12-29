@@ -126,64 +126,33 @@ void dentry_print(inode_t *ip)
 	printf("\n");
 }
 
-/*------------------从文件名到文件路径-----------------*/
-
-/*
-	Examples:
-	get_element("a/bb/c", name) = "bb/c" + name = "a"
-	get_element("///aa//bb", name) = "bb" + name = "aa"
-	get_element("aaa", name) = "" + name = "aaa"
-	get_element("", name) = NULL + name = ""
-	get_element("//", name) = NULL + name = ""
-*/
-static char* get_element(char *path, char *name)
+static const char *skip_slashes(const char *path)
 {
-	/* 跳过前置的'/' */
     while (*path == '/')
-		path++;
-
-	/* 如果遇到末尾了则返回 */
-    if (*path == 0) {
-		name[0] = 0;
-		return NULL;
-	}
-
-	/* 记录起点位置 */
-    char *start = path;
-
-	/* 推进path直到遇到'/'或者到达末尾 */
-	while (*path != '/' && *path != 0)
         path++;
-
-	/* 提取到的name的长度 */
-    int len = path - start;
-	if (len >= MAXLEN_FILENAME)
-        return NULL;
-
-	/* 设置name */
-	memmove(name, start, len);
-	name[len] = 0;
-
-	/* 跳过后置的'/' */
-    while (*path == '/') path++;
-
     return path;
 }
-/*
-	根据文件路径(/A/B/C)查找对应inode(inode_B or inode_C)
-	如果find_parent_inode == true, 返回父节点inode, name为下一级子节点的名字
-	如果find_parent_inode == false, 返回子节点inode, name无意义
-	如果失败返回NULL
-*/
-static inode_t *__path_to_inode(char *path, char *name, bool parent)
+
+static const char *next_component(const char *path, char *name)
+{
+    uint32 len = 0;
+    while (path[len] && path[len] != '/') {
+        if (++len >= MAXLEN_FILENAME)
+            return NULL;
+    }
+    memmove(name, path, len);
+    name[len] = 0;
+    return skip_slashes(path + len);
+}
+
+static inode_t *walk_path(const char *path, char *name, bool parent)
 {
     if (!path || *path != '/')
         return NULL;
     inode_t *ip = inode_get(ROOT_INODE);
-    while (*path == '/')
-        path++;
+    path = skip_slashes(path);
     while (ip && *path) {
-        path = get_element(path, name);
+        path = next_component(path, name);
         if (!path)
             break;
         inode_lock(ip);
@@ -209,13 +178,13 @@ static inode_t *__path_to_inode(char *path, char *name, bool parent)
     return NULL;
 }
 
-inode_t *path_to_inode(char *path)
+inode_t *path_to_inode(const char *path)
 {
     char name[MAXLEN_FILENAME];
-    return __path_to_inode(path, name, false);
+    return walk_path(path, name, false);
 }
 
-inode_t *path_to_parent_inode(char *path, char *name)
+inode_t *path_to_parent_inode(const char *path, char *name)
 {
-    return __path_to_inode(path, name, true);
+    return walk_path(path, name, true);
 }
