@@ -51,15 +51,20 @@ static int heap_page_index(uint64 pa) {
     return (int)((pa - begin) / PGSIZE);
 }
 
-static void partial_add(heap_class_t *c, heap_page_t *p) {
-    p->prev = NULL;
-    p->next = c->partial;
-    if (p->next != NULL)
-        p->next->prev = p;
-    c->partial = p;
-}
+static void update_partial(heap_class_t *c, heap_page_t *p) {
+    bool linked = p == c->partial || p->prev != NULL;
+    bool partial = p->free_count != 0 && p->free_count * c->size < PGSIZE;
+    if (linked == partial)
+        return;
 
-static void partial_remove(heap_class_t *c, heap_page_t *p) {
+    if (partial) {
+        p->next = c->partial;
+        if (p->next != NULL)
+            p->next->prev = p;
+        c->partial = p;
+        return;
+    }
+
     if (p->prev != NULL)
         p->prev->next = p->next;
     else
@@ -120,7 +125,6 @@ void *kmalloc_aligned(uint64 size, uint64 align)
             spinlock_release(&c->lock);
             return NULL;
         }
-        partial_add(c, p);
     }
 
     unsigned word = p->used[0] == ~0ull ? 1 : 0;
@@ -130,8 +134,7 @@ void *kmalloc_aligned(uint64 size, uint64 align)
     p->used[word] |= 1ull << bit;
     p->free_count--;
     c->stats.live++;
-    if (p->free_count == 0)
-        partial_remove(c, p);
+    update_partial(c, p);
     void *result = (void *)(p->pa + (word * 64 + bit) * c->size);
     spinlock_release(&c->lock);
     return result;
@@ -159,13 +162,11 @@ void kfree(void *ptr) {
     uint64 bit = 1ull << (block % 64);
     assert((p->used[block / 64] & bit) != 0, "heap free: block already free");
     p->used[block / 64] &= ~bit;
-    if (p->free_count == 0)
-        partial_add(c, p);
     p->free_count++;
+    update_partial(c, p);
     c->stats.live--;
 
     if (p->free_count == PGSIZE / c->size) {
-        partial_remove(c, p);
         if (c->spare == NULL) {
             c->spare = p;
         } else {

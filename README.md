@@ -201,7 +201,6 @@ void *kmalloc_aligned(uint64 size, uint64 align)
             spinlock_release(&c->lock);
             return NULL;
         }
-        partial_add(c, p);
     }
 
     unsigned word = p->used[0] == ~0ull ? 1 : 0;
@@ -211,8 +210,7 @@ void *kmalloc_aligned(uint64 size, uint64 align)
     p->used[word] |= 1ull << bit;
     p->free_count--;
     c->stats.live++;
-    if (p->free_count == 0)
-        partial_remove(c, p);
+    update_partial(c, p);
     void *result = (void *)(p->pa + (word * 64 + bit) * c->size);
     spinlock_release(&c->lock);
     return result;
