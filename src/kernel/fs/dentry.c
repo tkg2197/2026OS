@@ -137,7 +137,7 @@ void dentry_print(inode_t *ip)
 	get_element("", name) = NULL + name = ""
 	get_element("//", name) = NULL + name = ""
 */
-static char* get_element(char *path, char *name)
+static const char *get_element(const char *path, char *name)
 {
 	/* 跳过前置的'/' */
     while (*path == '/')
@@ -150,7 +150,7 @@ static char* get_element(char *path, char *name)
 	}
 
 	/* 记录起点位置 */
-    char *start = path;
+    const char *start = path;
 
 	/* 推进path直到遇到'/'或者到达末尾 */
 	while (*path != '/' && *path != 0)
@@ -176,7 +176,7 @@ static char* get_element(char *path, char *name)
 	如果find_parent_inode == false, 返回子节点inode, name无意义
 	如果失败返回NULL
 */
-static inode_t *__path_to_inode(char *path, char *name, bool parent)
+static inode_t *__path_to_inode(const char *path, char *name, bool parent)
 {
     if (!path || !*path)
         return NULL;
@@ -210,13 +210,13 @@ static inode_t *__path_to_inode(char *path, char *name, bool parent)
     return NULL;
 }
 
-inode_t *path_to_inode(char *path)
+inode_t *path_to_inode(const char *path)
 {
     char name[MAXLEN_FILENAME];
     return __path_to_inode(path, name, false);
 }
 
-inode_t *path_to_parent_inode(char *path, char *name)
+inode_t *path_to_parent_inode(const char *path, char *name)
 {
     return __path_to_inode(path, name, true);
 }
@@ -300,7 +300,7 @@ uint32 inode_to_path(inode_t *ip, char *path, uint32 len)
     return pos;
 }
 
-inode_t *path_create_inode(char *path, uint16 type, uint16 major, uint16 minor)
+inode_t *path_create_inode(const char *path, uint16 type, uint16 major, uint16 minor)
 {
     char name[MAXLEN_FILENAME];
     inode_t *dp = path_to_parent_inode(path, name);

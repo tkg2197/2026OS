@@ -1,20 +1,6 @@
 #include "mod.h"
 #include "../proc/mod.h"
 
-device_t device_table[N_DEVICE];
-
-/* 标准输入设备 */
-static uint32 device_stdin_read(uint32 len, uint64 dst, bool is_user_dst)
-{
-	return cons_read(len, dst, is_user_dst);
-}
-
-/* 标准输出设备 */
-static uint32 device_stdout_write(uint32 len, uint64 src, bool is_user_src)
-{
-	return cons_write(len, src, is_user_src);
-}
-
 /* 标准错误输出设备 */
 static uint32 device_stderr_write(uint32 len, uint64 src, bool is_user_src)
 {
@@ -97,18 +83,16 @@ static uint32 device_gpt0_write(uint32 len, uint64 src, bool is_user_src)
 	return len;
 }
 
-/* 注册设备 */
-static void device_register(uint32 index, char* name,
-	uint32(*read)(uint32, uint64, bool),
-	uint32(*write)(uint32, uint64, bool))
-{
-	memmove(device_table[index].name, name, strlen(name) + 1);
-	device_table[index].read = read;
-	device_table[index].write = write;
-}
+static const device_t device_table[N_DEVICE] = {
+    [INODE_MAJOR_STDIN]  = { .name = "/dev/stdin",  .read = cons_read },
+    [INODE_MAJOR_STDOUT] = { .name = "/dev/stdout", .write = cons_write },
+    [INODE_MAJOR_STDERR] = { .name = "/dev/stderr", .write = device_stderr_write },
+    [INODE_MAJOR_ZERO]   = { .name = "/dev/zero",   .read = device_zero_read },
+    [INODE_MAJOR_NULL]   = { .name = "/dev/null",   .read = device_null_read, .write = device_null_write },
+    [INODE_MAJOR_GPT0]   = { .name = "/dev/gpt0",   .write = device_gpt0_write },
+};
 
-
-static void ensure_node(char *path, uint16 type, uint16 major)
+static void ensure_node(const char *path, uint16 type, uint16 major)
 {
     inode_t *ip = path_to_inode(path);
     if (!ip)
@@ -122,13 +106,6 @@ static void ensure_node(char *path, uint16 type, uint16 major)
 
 void device_init(void)
 {
-    device_register(INODE_MAJOR_STDIN, "/dev/stdin", device_stdin_read, NULL);
-    device_register(INODE_MAJOR_STDOUT, "/dev/stdout", NULL, device_stdout_write);
-    device_register(INODE_MAJOR_STDERR, "/dev/stderr", NULL, device_stderr_write);
-    device_register(INODE_MAJOR_ZERO, "/dev/zero", device_zero_read, NULL);
-    device_register(INODE_MAJOR_NULL, "/dev/null", device_null_read, device_null_write);
-    device_register(INODE_MAJOR_GPT0, "/dev/gpt0", NULL, device_gpt0_write);
-
     ensure_node("/dev", INODE_TYPE_DIR, INODE_MAJOR_DEFAULT);
     for (uint16 i = 0; i < N_DEVICE; i++)
         if (device_table[i].name[0])
@@ -139,7 +116,7 @@ bool device_open_check(uint16 major, uint32 mode)
 {
     if (major >= N_DEVICE || !device_table[major].name[0])
         return false;
-    device_t *d = &device_table[major];
+    const device_t *d = &device_table[major];
     return (mode & (FILE_OPEN_READ | FILE_OPEN_WRITE)) &&
            (!(mode & FILE_OPEN_READ) || d->read) &&
            (!(mode & FILE_OPEN_WRITE) || d->write);
