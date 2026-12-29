@@ -60,23 +60,19 @@ static void printptr(struct printbuf *out, uint64 x)
 {
     put_char(out, '0');
     put_char(out, 'x');
-    for (int i = 0; i < (sizeof(uint64) * 2); i++, x <<= 4)
-        put_char(out, digits[x >> (sizeof(uint64) * 8 - 4)]);
+    for (int shift = sizeof(x) * 8 - 4; shift >= 0; shift -= 4)
+        put_char(out, digits[(x >> shift) & 0xf]);
 }
 
 // Lab 1 约定 %p 输出 32 位十六进制数，%x 输出带 0x 前缀的 64 位数。
 static void format(struct printbuf *out, const char *fmt, va_list ap)
 {
     for (; *fmt; fmt++) {
-        if (*fmt != '%') {
+        if (*fmt != '%' || fmt[1] == '\0') {
             put_char(out, *fmt);
             continue;
         }
         fmt++;
-        if (*fmt == '\0') {
-            put_char(out, '%');
-            break;
-        }
         switch (*fmt) {
         case 'd': {
             int n = va_arg(ap, int);
@@ -105,11 +101,9 @@ static void format(struct printbuf *out, const char *fmt, va_list ap)
                 put_char(out, *s++);
             break;
         }
-        case '%':
-            put_char(out, '%');
-            break;
         default:
-            put_char(out, '%');
+            if (*fmt != '%')
+                put_char(out, '%');
             put_char(out, *fmt);
             break;
         }
