@@ -4,17 +4,16 @@
 static uint64 next_deadline[NCPU];
 static uint64 ticks;
 
-static void set_deadline(uint64 deadline)
+static void set_deadline(int hart, uint64 deadline)
 {
+    next_deadline[hart] = deadline;
     if (sbi_set_timer(deadline).error != SBI_SUCCESS)
         panic("sbi_set_timer");
 }
 
 void timer_init(void)
 {
-    uint64 deadline = r_time() + INTERVAL;
-    next_deadline[mycpuid()] = deadline;
-    set_deadline(deadline);
+    set_deadline(mycpuid(), r_time() + INTERVAL);
     w_sie(r_sie() | SIE_STIE);
 }
 
@@ -23,14 +22,9 @@ uint64 timer_rearm(void)
     int hart = mycpuid();
     uint64 deadline = next_deadline[hart];
     uint64 late = r_time() - deadline;
-    uint64 elapsed = 0;
     // A stale pending interrupt can arrive before the newly armed deadline.
-    if ((int64)late >= 0) {
-        elapsed = 1 + late / INTERVAL;
-        deadline += elapsed * INTERVAL;
-        next_deadline[hart] = deadline;
-    }
-    set_deadline(deadline);
+    uint64 elapsed = (int64)late < 0 ? 0 : 1 + late / INTERVAL;
+    set_deadline(hart, deadline + elapsed * INTERVAL);
     return elapsed;
 }
 
