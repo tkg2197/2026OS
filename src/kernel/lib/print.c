@@ -66,8 +66,8 @@ static void printptr(struct printbuf *out, uint64 x)
 {
     put_char(out, '0');
     put_char(out, 'x');
-    for (int i = 0; i < (sizeof(uint64) * 2); i++, x <<= 4)
-        put_char(out, digits[x >> (sizeof(uint64) * 8 - 4)]);
+    for (int shift = sizeof(x) * 8 - 4; shift >= 0; shift -= 4)
+        put_char(out, digits[(x >> shift) & 0xf]);
 }
 
 // Decode the binary64 argument using integer operations. Trap paths do

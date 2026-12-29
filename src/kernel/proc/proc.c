@@ -149,6 +149,13 @@ static int alloc_pid(void)
     return pid;
 }
 
+static void discard_embryo(proc_t *p)
+{
+    spinlock_acquire(&p->lk);
+    proc_free(p);
+    spinlock_release(&p->lk);
+}
+
 proc_t *proc_alloc(void)
 {
     proc_t *p;
@@ -182,9 +189,7 @@ found:
     return p;
 
 fail:
-    spinlock_acquire(&p->lk);
-    proc_free(p);
-    spinlock_release(&p->lk);
+    discard_embryo(p);
     return NULL;
 }
 
@@ -251,9 +256,7 @@ void proc_make_first(void)
     spinlock_release(&p->lk);
     if (load_initcode(p) < 0)
     {
-        spinlock_acquire(&p->lk);
-        proc_free(p);
-        spinlock_release(&p->lk);
+        discard_embryo(p);
         panic("cannot load proczero");
     }
     memmove(p->name, "proczero", sizeof("proczero"));
@@ -311,9 +314,7 @@ int proc_fork(void)
         uvm_copy_pgtbl(parent->pgtbl, child->pgtbl, parent->heap_top,
                       parent->ustack_npage, parent->mmap) < 0)
     {
-        spinlock_acquire(&child->lk);
-        proc_free(child);
-        spinlock_release(&child->lk);
+        discard_embryo(child);
         return -1;
     }
     child->cwd = inode_dup(parent->cwd);

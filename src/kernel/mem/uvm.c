@@ -221,11 +221,17 @@ static uint64 uvm_mmap_find(mmap_region_t *head, uint64 len,
     return len <= MMAP_END - begin ? begin : 0;
 }
 
+static bool valid_mmap_range(uint64 begin, uint64 size)
+{
+    return begin >= MMAP_BEGIN && begin < MMAP_END && begin % PGSIZE == 0 &&
+           size && size <= MMAP_END - begin;
+}
+
 uint64 uvm_mmap(uint64 begin, uint32 npages, int perm)
 {
     uint64 size = (uint64)npages * PGSIZE;
-    if (!size || size > MMAP_END - MMAP_BEGIN || begin % PGSIZE ||
-        !vm_valid_perm(perm | PTE_U))
+    perm |= PTE_U;
+    if (!valid_mmap_range(begin ? begin : MMAP_BEGIN, size) || !vm_valid_perm(perm))
         return 0;
 
     proc_t *p = myproc();
@@ -239,8 +245,6 @@ uint64 uvm_mmap(uint64 begin, uint32 npages, int perm)
     }
     else
     {
-        if (begin < MMAP_BEGIN || begin > MMAP_END - size)
-            return 0;
         while (next && region_end(next) <= begin)
         {
             prev = next;
@@ -250,17 +254,8 @@ uint64 uvm_mmap(uint64 begin, uint32 npages, int perm)
             return 0;
     }
 
-    perm |= PTE_U;
-    bool join_prev = prev && region_end(prev) == begin && prev->perm == perm;
     bool join_next = next && next->begin == begin + size && next->perm == perm;
-    mmap_region_t *node = NULL;
-    if (!join_prev && !join_next)
-    {
-        node = mmap_region_alloc();
-        if (!node)
-            return 0;
-    }
-    if (join_prev)
+    if (prev && region_end(prev) == begin && prev->perm == perm)
     {
         prev->npages += npages;
         if (join_next)
@@ -277,6 +272,9 @@ uint64 uvm_mmap(uint64 begin, uint32 npages, int perm)
     }
     else
     {
+        mmap_region_t *node = mmap_region_alloc();
+        if (!node)
+            return 0;
         *node = (mmap_region_t){ .begin = begin, .npages = npages,
                                 .perm = perm, .next = next };
         if (prev)
@@ -290,8 +288,7 @@ uint64 uvm_mmap(uint64 begin, uint32 npages, int perm)
 int uvm_munmap(uint64 begin, uint32 npages)
 {
     uint64 size = (uint64)npages * PGSIZE;
-    if (!size || size > MMAP_END - MMAP_BEGIN || begin % PGSIZE ||
-        begin < MMAP_BEGIN || begin > MMAP_END - size)
+    if (!valid_mmap_range(begin, size))
         return -1;
 
     uint64 end = begin + size;
