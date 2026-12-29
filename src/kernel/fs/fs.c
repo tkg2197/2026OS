@@ -274,6 +274,9 @@ void fs_init()
 	if (ip_4 == NULL)
 		panic("invalid ip_4");
 
+	assert(path_to_inode("/AABBC/aaabb/file.txt/child") == NULL,
+	       "lookup accepted a child of a regular file");
+
 	ip_5 = path_to_parent_inode(path, name);
 	if (ip_5 == NULL)
 		panic("invalid ip_5");
