@@ -28,6 +28,18 @@ pgtbl_t proc_pgtbl_init(uint64 trapframe)
     return table;
 }
 
+static void *map_user_page(pgtbl_t table, uint64 va, int perm)
+{
+    void *page = pmem_try_alloc(false);
+    if (page == NULL)
+        return NULL;
+    if (!vm_try_mappage(table, va, (uint64)page, perm | PTE_U)) {
+        pmem_free((uint64)page, false);
+        return NULL;
+    }
+    return page;
+}
+
 void proc_make_first(void)
 {
     assert(mycpuid() == 0 && myproc() == NULL, "first process: wrong cpu/state");
@@ -42,23 +54,13 @@ void proc_make_first(void)
     if (p->pgtbl == NULL)
         goto free_tf;
 
-    void *stack = pmem_try_alloc(false);
-    if (stack == NULL)
+    if (map_user_page(p->pgtbl, USTACK, PTE_R | PTE_W) == NULL)
         goto free_table;
-    if (!vm_try_mappage(p->pgtbl, USTACK, (uint64)stack, PTE_R | PTE_W | PTE_U)) {
-        pmem_free((uint64)stack, false);
-        goto free_table;
-    }
-
-    void *code = pmem_try_alloc(false);
+    void *code = map_user_page(p->pgtbl, USER_BASE, PTE_R | PTE_X);
     if (code == NULL)
         goto free_stack;
     memmove(code, initcode, initcode_len);
     asm volatile("fence.i" ::: "memory");
-    if (!vm_try_mappage(p->pgtbl, USER_BASE, (uint64)code, PTE_R | PTE_X | PTE_U)) {
-        pmem_free((uint64)code, false);
-        goto free_stack;
-    }
 
     p->pid = 0;
     p->heap_top = USER_BASE + PGSIZE;
