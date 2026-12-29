@@ -5,38 +5,16 @@ static buffer_node_t buf_cache[N_BUFFER];
 static buffer_node_t buf_head_active, buf_head_inactive;
 static spinlock_t lk_buf_cache;
 
-/*
-	将一个节点拿出来并插入
-	1. 活跃链表的头部 buf_head_active->next
-	2. 活跃链表的尾部 buf_head_active->prev
-	3. 不活跃链表的头部 buf_head_inactive->next
-	4. 不活跃链表的尾部 buf_head_inactive->prev
-*/
-static void insert_node(buffer_node_t *node, bool insert_active, bool insert_next)
+static void move_after(buffer_node_t *node, buffer_node_t *prev)
 {
-	/* 如果有需要, 让node先离开当前位置 */
-	if (node->next != NULL && node->prev != NULL) {
-		node->next->prev = node->prev;
-		node->prev->next = node->next;
-	}
-
-	/* 选择目标双向循环链表 */
-	buffer_node_t *head = &buf_head_inactive;
-	if (insert_active)
-		head = &buf_head_active;
-
-	/* 然后将node插入head->next or head->prev */
-	if (insert_next) {
-		node->next = head->next;
-		node->next->prev = node;
-		node->prev = head;
-		head->next = node;
-	} else {
-		node->prev = head->prev;
-		node->prev->next = node;
-		node->next = head;
-		head->prev = node;
-	}
+    if (node->next) {
+        node->prev->next = node->next;
+        node->next->prev = node->prev;
+    }
+    node->prev = prev;
+    node->next = prev->next;
+    node->next->prev = node;
+    prev->next = node;
 }
 
 void buffer_init(void)
@@ -48,7 +26,7 @@ void buffer_init(void)
         buffer_t *buf = &buf_cache[i].buf;
         buf->block_num = BLOCK_NUM_UNUSED;
         sleeplock_init(&buf->slk, "block");
-        insert_node(&buf_cache[i], false, false);
+        move_after(&buf_cache[i], buf_head_inactive.prev);
     }
 }
 
@@ -97,7 +75,8 @@ buffer_t *buffer_get(uint32 block)
         return NULL;
     }
     buf->ref++;
-    insert_node(node, true, hit);
+    // 命中时移到活跃链表头部，新装入的块排在尾部。
+    move_after(node, hit ? &buf_head_active : buf_head_active.prev);
     spinlock_release(&lk_buf_cache);
 
     // 首个拿到睡眠锁的进程负责装入数据，其他命中者等待装入完成。
@@ -117,7 +96,7 @@ void buffer_put(buffer_t *buf)
     sleeplock_release(&buf->slk);
     spinlock_acquire(&lk_buf_cache);
     if (--buf->ref == 0)
-        insert_node((buffer_node_t *)buf, false, true);
+        move_after((buffer_node_t *)buf, &buf_head_inactive);
     spinlock_release(&lk_buf_cache);
 }
 
