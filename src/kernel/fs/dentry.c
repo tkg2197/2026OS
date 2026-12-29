@@ -154,11 +154,11 @@ static inode_t *walk_path(const char *path, char *name, bool parent)
     while (ip && *path) {
         path = next_component(path, name);
         if (!path)
-            break;
+            goto fail;
         inode_lock(ip);
         if (ip->disk_info.type != INODE_TYPE_DIR) {
             inode_unlock(ip);
-            break;
+            goto fail;
         }
         if (parent && !*path) {
             inode_unlock(ip);
@@ -171,8 +171,10 @@ static inode_t *walk_path(const char *path, char *name, bool parent)
         inode_put(ip);
         ip = next;
     }
-    if (ip && path && !*path && !parent)
+    if (!parent)
         return ip;
+
+fail:
     if (ip)
         inode_put(ip);
     return NULL;
