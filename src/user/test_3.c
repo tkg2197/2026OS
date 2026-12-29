@@ -39,6 +39,12 @@ void main(int argc, char *argv[])
 		sys_exit(1);
 	}
 
+	if (sys_open("./hello.txt/child", OPEN_READ) != -1 ||
+	    sys_open("/link.txt/child", OPEN_READ) != -1) {
+		fprintf(STDERR, "open accepted a child of a regular file\n");
+		sys_exit(1);
+	}
+
 	fprintf(fd2, "hello world!");
 	sys_read(fd1, 32, tmp);
 	fprintf(STDOUT, "read data = %s\n", tmp);
